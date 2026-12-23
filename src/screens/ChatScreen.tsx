@@ -23,6 +23,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { ErrorBanner } from '../components/ScreenState';
 import { useChatStore, type ChatMessageRecord } from '../store/useChatStore';
 import { useModelStore } from '../store/useModelStore';
+import { useSettingsStore, type EngineMode } from '../store/useSettingsStore';
 import { formatDuration, formatTokensPerSecond } from '../utils/format';
 
 type MainTabParamList = {
@@ -48,9 +49,10 @@ function MessageBubble({ message }: { message: ChatMessageRecord }) {
     return null;
   }
   const isStreaming = message.status === 'streaming';
+  const isCloud = message.engine === 'cloud';
   return (
     <View style={styles.assistantBubble}>
-      <Text style={styles.roleLabel}>端侧输出</Text>
+      <Text style={styles.roleLabel}>{isCloud ? '云端输出' : '端侧输出'}</Text>
       {message.content.length > 0 ? (
         <Text selectable style={styles.assistantText}>
           {message.content}
@@ -99,14 +101,30 @@ export default function ChatScreen() {
   const clearError = useChatStore((state) => state.clearError);
   const loadedModelId = useModelStore((state) => state.loadedModelId);
   const modelPhase = useModelStore((state) => state.phase);
+  const cloudConfig = useSettingsStore((state) => state.cloudConfig);
+  const engineMode = useSettingsStore((state) => state.engineMode);
+  const setEngineMode = useSettingsStore((state) => state.setEngineMode);
 
   const scrollRef = useRef<ScrollViewInstance>(null);
   const rootRef = useRef<ViewInstance>(null);
   // 顶部导航 Header 高度未知，用根视图在窗口中的 Y 偏移作为键盘避让补偿，避免输入框被键盘遮挡。
   const [keyboardOffset, setKeyboardOffset] = useState(0);
 
-  const isReady = loadedModelId !== null && modelPhase === 'loaded';
+  const isLocalReady = loadedModelId !== null && modelPhase === 'loaded';
+  const isCloudReady =
+    cloudConfig.endpoint.trim().length > 0 &&
+    cloudConfig.model.trim().length > 0 &&
+    cloudConfig.apiKey.trim().length > 0;
+  const isReady = engineMode === 'local' ? isLocalReady : isCloudReady;
+  const isCloud = engineMode === 'cloud';
   const canSend = input.trim().length > 0;
+
+  const handleModeChange = (mode: EngineMode) => {
+    if (isGenerating || engineMode === mode) {
+      return;
+    }
+    void setEngineMode(mode);
+  };
 
   const handleRootLayout = () => {
     rootRef.current?.measureInWindow((_x, y) => {
@@ -126,15 +144,64 @@ export default function ChatScreen() {
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
           keyboardVerticalOffset={keyboardOffset}
         >
-          <View style={styles.statusRow}>
-            <View style={[styles.dot, isReady ? styles.dotReady : styles.dotIdle]} />
-            <Text style={styles.statusText}>
-              {isReady ? '端侧模型已就绪' : '端侧模型未加载'}
-              {isGenerating ? ' · 正在生成…' : ''}
-            </Text>
-            <Pressable onPress={() => navigation.navigate('模型')} hitSlop={8}>
-              <Text style={styles.linkText}>去模型页</Text>
-            </Pressable>
+          <View style={styles.header}>
+            <View style={styles.segmentRow}>
+              <Pressable
+                disabled={isGenerating}
+                onPress={() => handleModeChange('local')}
+                style={[
+                  styles.segment,
+                  engineMode === 'local' && styles.segmentActive,
+                  isGenerating && styles.segmentDisabled,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.segmentText,
+                    engineMode === 'local' && styles.segmentTextActive,
+                  ]}
+                >
+                  端侧
+                </Text>
+              </Pressable>
+              <Pressable
+                disabled={isGenerating}
+                onPress={() => handleModeChange('cloud')}
+                style={[
+                  styles.segment,
+                  engineMode === 'cloud' && styles.segmentActive,
+                  isGenerating && styles.segmentDisabled,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.segmentText,
+                    engineMode === 'cloud' && styles.segmentTextActive,
+                  ]}
+                >
+                  云端
+                </Text>
+              </Pressable>
+            </View>
+            <View style={styles.statusRow}>
+              <View style={[styles.dot, isReady ? styles.dotReady : styles.dotIdle]} />
+              <Text style={styles.statusText}>
+                {isCloud
+                  ? isReady
+                    ? '云端配置已就绪'
+                    : '云端配置未完成'
+                  : isReady
+                    ? '端侧模型已就绪'
+                    : '端侧模型未加载'}
+                {isGenerating ? ' · 正在生成…' : ''}
+              </Text>
+              <Pressable
+                onPress={() => navigation.navigate(isCloud ? '设置' : '模型')}
+                hitSlop={8}
+              >
+                <Text style={styles.linkText}>{isCloud ? '去设置页' : '去模型页'}</Text>
+              </Pressable>
+            </View>
           </View>
 
           <ScrollView
@@ -149,9 +216,13 @@ export default function ChatScreen() {
           >
             {messages.length === 0 ? (
               <View style={styles.emptyState}>
-                <Text style={styles.emptyTitle}>开始端侧对话</Text>
+                <Text style={styles.emptyTitle}>
+                  {isCloud ? '开始云端对话' : '开始端侧对话'}
+                </Text>
                 <Text style={styles.emptyText}>
-                  模型加载后可离线多轮对话，支持流式输出、随时停止与清空会话。
+                  {isCloud
+                    ? '云端配置完成后可多轮对话，支持流式输出、随时停止与清空会话。'
+                    : '模型加载后可离线多轮对话，支持流式输出、随时停止与清空会话。'}
                 </Text>
               </View>
             ) : (
@@ -173,7 +244,9 @@ export default function ChatScreen() {
                 onChangeText={setInput}
                 editable={!isGenerating}
                 multiline
-                placeholder="输入消息，端侧模型离线推理…"
+                placeholder={
+                  isCloud ? '输入消息，云端模型流式回复…' : '输入消息，端侧模型离线推理…'
+                }
                 placeholderTextColor="#98A2B3"
                 style={styles.input}
               />
@@ -199,7 +272,11 @@ export default function ChatScreen() {
             </View>
 
             {!isReady && !isGenerating ? (
-              <Text style={styles.hintText}>端侧模型未加载，发送前请先到模型页下载并加载。</Text>
+              <Text style={styles.hintText}>
+                {isCloud
+                  ? '云端配置未完成，发送前请先到设置页填写端点、模型与 API Key。'
+                  : '端侧模型未加载，发送前请先到模型页下载并加载。'}
+              </Text>
             ) : null}
 
             {!isGenerating && messages.length > 0 ? (
@@ -218,14 +295,31 @@ const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#F8FAFC' },
   safeArea: { flex: 1 },
   container: { flex: 1 },
+  header: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    gap: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E4E7EC',
+  },
+  segmentRow: { flexDirection: 'row', gap: 8 },
+  segment: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: '#D0D5DD',
+    borderRadius: 8,
+    paddingVertical: 6,
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+  },
+  segmentActive: { backgroundColor: '#175CD3', borderColor: '#175CD3' },
+  segmentDisabled: { opacity: 0.5 },
+  segmentText: { fontSize: 13, fontWeight: '600', color: '#344054' },
+  segmentTextActive: { color: '#FFFFFF' },
   statusRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#E4E7EC',
   },
   dot: { width: 8, height: 8, borderRadius: 4 },
   dotReady: { backgroundColor: '#12B76A' },

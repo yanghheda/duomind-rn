@@ -52,6 +52,13 @@ export type RouteReason =
   | 'fallback_cloud'
   | 'fallback_local';
 
+/** 云端 OpenAI 兼容协议配置：端点在设置页配置，API Key 仅存系统安全存储。 */
+export interface CloudConfig {
+  endpoint: string;
+  apiKey: string;
+  model: string;
+}
+
 export interface RouteContext {
   network: 'wifi' | 'cellular' | 'none';
   localReady: boolean;

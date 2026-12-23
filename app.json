@@ -39,7 +39,8 @@
           "forceCxx20": true,
           "enableOpenCLAndHexagon": true
         }
-      ]
+      ],
+      "expo-secure-store"
     ]
   }
 }

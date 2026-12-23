@@ -13,6 +13,9 @@ export type AppErrorCode =
   | 'load_failed'
   | 'inference_failed'
   | 'release_failed'
+  | 'cloud_not_configured'
+  | 'cloud_unauthorized'
+  | 'cloud_request_failed'
   | 'unknown';
 
 export class AppError extends Error {

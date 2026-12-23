@@ -1,13 +1,15 @@
 /**
- * 多轮端侧对话状态：消息列表、流式增量追加、停止生成、清空会话与错误落地。
- * 会话持久化、路由徽标与双引擎编排属于后续里程碑，不在此提前实现。
+ * 多轮对话状态：消息列表、流式增量追加、停止生成、清空会话与错误落地。
+ * M3 起按设置页选择的手动引擎（端侧/云端）经统一 InferenceEngine 接口调用；
+ * 路由决策、引擎徽标 reason 与会话持久化属于后续里程碑，不在此提前实现。
  */
 
 import { create } from 'zustand';
 
-import { localEngine } from '../engines/LocalEngine';
-import type { ChatMessage, InferenceMetrics, StreamChunk } from '../engines/types';
+import { getEngineById } from '../engines';
+import type { ChatMessage, EngineId, InferenceMetrics, StreamChunk } from '../engines/types';
 import { getLoadedModel } from '../model/ModelManager';
+import { useSettingsStore } from './useSettingsStore';
 import { getErrorMessage, isCanceledError } from '../utils/errors';
 
 export type ChatMessageRole = 'user' | 'assistant' | 'system';
@@ -20,17 +22,22 @@ export interface ChatMessageRecord {
   status: ChatMessageStatus;
   error?: string;
   metrics?: InferenceMetrics;
+  /** 本条 assistant 消息使用的引擎，流式阶段先标记，完成后以 metrics.engine 为准。 */
+  engine?: EngineId;
 }
 
-const SYSTEM_PROMPT = '你是 DuoMind 的端侧助手，请直接、简洁地回答。';
+const SYSTEM_PROMPT = '你是 DuoMind 的助手，请直接、简洁地回答。';
 const MAX_TOKENS = 512;
 const TEMPERATURE = 0.7;
-const MODEL_NOT_READY_MESSAGE = '端侧模型尚未加载，请先到模型页下载并加载。';
+const LOCAL_NOT_READY_MESSAGE = '端侧模型尚未加载，请先到模型页下载并加载。';
+const CLOUD_NOT_READY_MESSAGE =
+  '云端配置不完整，请先到设置页填写端点、模型与 API Key。';
 
 interface ChatState {
   messages: ChatMessageRecord[];
   input: string;
   isGenerating: boolean;
+  activeEngineId: EngineId | null;
   error: string | null;
   controller: AbortController | null;
   runId: number;
@@ -69,10 +76,15 @@ function buildHistory(
   return history;
 }
 
+function notReadyMessage(engineId: EngineId): string {
+  return engineId === 'cloud' ? CLOUD_NOT_READY_MESSAGE : LOCAL_NOT_READY_MESSAGE;
+}
+
 export const useChatStore = create<ChatState>((set, get) => ({
   messages: [],
   input: '',
   isGenerating: false,
+  activeEngineId: null,
   error: null,
   controller: null,
   runId: 0,
@@ -88,8 +100,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (content.length === 0) {
       return;
     }
-    if (!getLoadedModel()) {
-      set({ error: MODEL_NOT_READY_MESSAGE });
+
+    const engineId = useSettingsStore.getState().engineMode;
+    const engine = getEngineById(engineId);
+    if (!(await engine.isReady())) {
+      set({ error: notReadyMessage(engineId) });
+      return;
+    }
+    // isReady 为异步，期间可能已有新请求启动。
+    if (get().isGenerating || get().controller) {
       return;
     }
 
@@ -107,6 +126,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       role: 'assistant',
       content: '',
       status: 'streaming',
+      engine: engineId,
     };
     const history = buildHistory(state.messages, content);
 
@@ -115,6 +135,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       input: '',
       error: null,
       isGenerating: true,
+      activeEngineId: engineId,
       controller,
       runId,
     });
@@ -134,7 +155,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     };
 
     try {
-      const result = await localEngine.chat(
+      const result = await engine.chat(
         history,
         { signal: controller.signal, maxTokens: MAX_TOKENS, temperature: TEMPERATURE },
         (chunk: StreamChunk) => {
@@ -160,6 +181,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ...message,
         content: finalText,
         metrics: result.metrics,
+        engine: result.metrics.engine,
         status: 'done',
         error: undefined,
       }));
@@ -167,8 +189,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (get().runId !== runId) {
         return;
       }
-      if (isCanceledError(error) || controller.signal.aborted || !getLoadedModel()) {
-        // 主动停止，或模型被前后台生命周期释放：保留已生成内容并标记为已停止。
+      const modelWasReleased = engineId === 'local' && !getLoadedModel();
+      if (isCanceledError(error) || controller.signal.aborted || modelWasReleased) {
+        // 主动停止，或端侧模型被前后台生命周期释放：保留已生成内容并标记为已停止。
         updateAssistant((message) => ({
           ...message,
           content: accumulated,
@@ -186,7 +209,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     } finally {
       if (get().runId === runId) {
-        set({ controller: null, isGenerating: false });
+        set({ controller: null, isGenerating: false, activeEngineId: null });
       }
     }
   },
@@ -198,8 +221,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
     controller.abort();
+    const activeEngineId = get().activeEngineId;
+    if (!activeEngineId) {
+      return;
+    }
     try {
-      await localEngine.abort();
+      await getEngineById(activeEngineId).abort();
     } catch (error) {
       set({ error: getErrorMessage(error) });
     }
@@ -214,6 +241,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       messages: [],
       error: null,
       isGenerating: false,
+      activeEngineId: null,
       controller: null,
       runId: nextRunId,
     });

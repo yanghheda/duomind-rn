@@ -167,6 +167,8 @@ PODS:
   - ExpoModulesWorklets (58.2.3):
     - ExpoModulesCore
     - ExpoModulesJSI
+  - ExpoSecureStore (58.0.4):
+    - ExpoModulesCore
   - ExpoStatusBar (58.0.6):
     - ExpoModulesCore
   - EXUpdatesInterface (58.0.1):
@@ -2081,6 +2083,7 @@ DEPENDENCIES:
   - ExpoModulesCore (from `../node_modules/expo-modules-core/ExpoModulesCore.podspec`)
   - ExpoModulesJSI (from `../node_modules/expo-modules-jsi/apple`)
   - ExpoModulesWorklets (from `../node_modules/expo-modules-core/ExpoModulesWorklets.podspec`)
+  - ExpoSecureStore (from `../node_modules/expo-secure-store/ios`)
   - ExpoStatusBar (from `../node_modules/expo-status-bar/ios`)
   - EXUpdatesInterface (from `../node_modules/expo-updates-interface/ios`)
   - fast_float (from `build/rndeps-facades/fast_float`)
@@ -2211,6 +2214,8 @@ EXTERNAL SOURCES:
     :path: "../node_modules/expo-modules-jsi/apple"
   ExpoModulesWorklets:
     :podspec: "../node_modules/expo-modules-core/ExpoModulesWorklets.podspec"
+  ExpoSecureStore:
+    :path: "../node_modules/expo-secure-store/ios"
   ExpoStatusBar:
     :path: "../node_modules/expo-status-bar/ios"
   EXUpdatesInterface:
@@ -2411,6 +2416,7 @@ SPEC CHECKSUMS:
   ExpoModulesCore: 46390068c51512a7491d3b73005fde136129c885
   ExpoModulesJSI: e773ce22fa7cc9fb677dc70a6d31833e8c7f11c6
   ExpoModulesWorklets: cbf1f681d196eeda8b23f1f3285645433cebfb2f
+  ExpoSecureStore: d2b79661c39643665b44a2fb1369031badb9fccd
   ExpoStatusBar: 2c483956629695fe37c84629ba590c7e5025a8b0
   EXUpdatesInterface: 1c6a522d0eb0485f4de3fa55d0316288763b3f10
   fast_float: 7c925d1cebf8328d4018d061f49377e9f887e3b4

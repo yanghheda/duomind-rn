@@ -10,7 +10,7 @@
 |---|---|---|
 | M1 工程初始化 | Expo 新架构工程、llama.rn 接入、真机跑通 `initLlama + completion` | ✅ 已完成 |
 | M2 模型层 + 端侧引擎 | ModelManager、LocalEngine、多轮对话页（F1、F2） | ✅ 已完成（真机验收通过） |
-| M3 云端引擎 | CloudEngine、引擎接口归一、设置页（F3） | ⏳ 未开始 |
+| M3 云端引擎 | CloudEngine、引擎接口归一、设置页（F3） | ✅ 已完成（真机验收通过） |
 | M4 路由与降级 | Router、决策矩阵、徽标、异常演练（F4、F5） | ⏳ 未开始 |
 | M5 生成式 UI | Intent 协议、6 组件、约束解码、兜底（F6） | ⏳ 未开始 |
 | M6 推理优化与看板 | Benchmark 看板、上下文压缩、KV 量化开关（F7、F8、F9） | ⏳ 未开始 |
@@ -19,7 +19,7 @@
 
 ## 功能清单
 
-### 已完成（M1–M2）
+### 已完成（M1–M3）
 
 - **端侧模型管理（F1）**
   - 模型清单内置真实 HuggingFace LFS 元数据：版本号、精确字节数、SHA-256；模型文件运行时不打包进 App。
@@ -33,10 +33,16 @@
   - 每条 assistant 消息展示本次真实采集指标：TTFT、总耗时、生成速度、prompt/completion tokens。
   - 前后台生命周期：进入后台先停止生成再自动释放端侧模型；回到前台自动重新加载此前驻留的模型；用户手动释放不触发自动重载；恢复失败进入统一错误态。
   - 模型已下载时支持飞行模式完整多轮对话。
+- **云端流式对话（F3）**
+  - 云端直连 OpenAI 兼容协议端点，默认百炼兼容模式 `https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions` 与模型 `qwen4-35b-a3b`；设置页可编辑端点、模型与 API Key，支持百炼 / DeepSeek 预设。
+  - API Key 仅存系统安全存储（`expo-secure-store`，Keychain/Keystore）；端点、模型与当前手动引擎存应用文档目录 `settings/cloud.json`，重启可恢复；支持输入掩码切换与「清除 API Key」。
+  - 通过 `expo/fetch` 流式响应解析 SSE：逐段回调 `delta.content`，忽略 `reasoning_content`，支持跨网络分片的 SSE 事件拼接与 `[DONE]`。
+  - `AbortSignal` / 停止生成可中断请求；非 2xx（含 401 鉴权失败）与网络异常转为可读中文错误，不泄漏 Key。
+  - 指标真实采集：TTFT / 总耗时为真实耗时；仅当服务端返回 `usage` 时填入真实 token 数并据此计算速度，否则 token 数与速度为 0，不估算不编造。
+  - 与端侧引擎共同实现 `InferenceEngine`，通过 `getEngineById` 统一调用；对话页顶部可手动切换「端侧 / 云端」（生成中禁用），气泡标签区分「端侧输出 / 云端输出」。
 
 ### 后续里程碑
 
-- **M3**：云端 OpenAI 兼容 SSE 引擎、设置页端点/Key 配置、引擎接口归一。
 - **M4**：意图/隐私分类、路由决策矩阵、每条消息引擎徽标与 `reason`、双向降级。
 - **M5**：`<ui_intent>` 协议、6 种生成式 UI 组件、GBNF/JSON Schema 约束解码、Zod 校验与兜底。
 - **M6**：Benchmark 看板（每次请求落库指标）、上下文压缩、KV Cache q8_0 / n_ctx / temperature 实验开关。
@@ -64,7 +70,7 @@
 └─────────────────────────────────────────────┘
 ```
 
-当前已实现：表现层（对话页、模型页）、`useChatStore` / `useModelStore`、`useModelLifecycle`、`LocalEngine`、`ModelManager`、`modelCatalog`。路由层、`CloudEngine`、生成式 UI 按 M3–M5 计划接入。
+当前已实现：表现层（对话页、模型页、设置页）、`useChatStore` / `useModelStore` / `useSettingsStore`、`useModelLifecycle`、`LocalEngine`、`CloudEngine`（`engines/index.ts` 统一入口）、`ModelManager`、`modelCatalog`、`services/settingsStorage`。路由层与生成式 UI 按 M4–M5 计划接入。
 
 约束：
 
@@ -78,8 +84,10 @@
 src/
 ├── components/        # 统一错误/提示组件
 ├── engines/
-│   ├── types.ts       # InferenceEngine 接口与共享类型
-│   └── LocalEngine.ts # llama.rn 封装（M3 增加 CloudEngine.ts）
+│   ├── types.ts        # InferenceEngine 接口与共享类型（含 CloudConfig）
+│   ├── index.ts        # getEngineById 统一引擎入口
+│   ├── LocalEngine.ts  # llama.rn 端侧封装
+│   └── CloudEngine.ts  # OpenAI 兼容 SSE 云端封装（expo/fetch）
 ├── hooks/
 │   └── useModelLifecycle.ts # AppState 前后台模型生命周期
 ├── model/
@@ -87,7 +95,9 @@ src/
 │   └── ModelManager.ts  # 下载、校验、暂停恢复、加载、释放
 ├── navigation/        # React Navigation（Native Stack + Bottom Tabs）
 ├── screens/           # Chat / Model / Benchmark / Settings
-├── store/             # useChatStore / useModelStore
+├── services/
+│   └── settingsStorage.ts # 云端配置持久化（Key 走安全存储）
+├── store/             # useChatStore / useModelStore / useSettingsStore
 └── utils/             # 错误归一化、格式化
 ```
 
@@ -99,7 +109,8 @@ src/
 | 语言 | TypeScript strict（禁止 `any` 兜底） |
 | 端侧推理 | `llama.rn` ^0.13（Metal / OpenCL） |
 | 端侧模型 | 主力 `Qwen3.5-2B-GGUF` Q4_K_M；低端兜底 `Qwen3-1.7B-GGUF` Q4_K_M（来源 `unsloth/*`，运行时走 hf-mirror 下载） |
-| 云端推理 | OpenAI 兼容协议（M3 接入） |
+| 云端推理 | OpenAI 兼容协议（DeepSeek / 百炼），`expo/fetch` + `ReadableStream` 解析 SSE |
+| 安全存储 | `expo-secure-store`（仅存 API Key） |
 | 状态管理 | Zustand |
 | 导航 | React Navigation（Native Stack + Bottom Tabs） |
 | 结构化校验 | Zod |
@@ -125,7 +136,7 @@ src/
 | 待真机实测 | 待记录 | Qwen3.5-2B / Q4_K_M | 待采集 | 待实测 | 待实测 | 待实测 | 待实测 | 待采集 |
 | 待真机实测 | 待记录 | Qwen3-1.7B / Q4_K_M | 待采集 | 待实测 | 待实测 | 待实测 | 待实测 | 待采集 |
 
-### 云端推理（M3 接入后采集）
+### 云端推理（M3 已接入，待真机实测采集）
 
 | 设备型号 | 系统版本 | 模型 / 端点 | 采样次数 | 平均 TTFT | 平均生成速度 | 采集时间 |
 |---|---|---|---|---|---|---|
@@ -147,6 +158,8 @@ npm install
 npx expo run:ios      # 编译并安装 iOS Debug dev client
 npx expo run:android  # 编译并安装 Android Debug（需 Android SDK）
 ```
+
+> M3 新增原生模块 `expo-secure-store`：从旧版本升级依赖后必须重新执行 `npx expo run:ios` / `npx expo run:android` 编译 dev client，仅重启 Metro 无法加载该原生模块。
 
 > llama.rn 安装阶段会下载官方预编译原生产物；若本机网络受限，需自行通过代理获取并校验 `node_modules/llama.rn/install/native-artifacts.json` 中的 SHA-256。
 
@@ -175,13 +188,16 @@ npm run lint       # ESLint 检查
 
 1. 打开「模型」页，选择模型并点击「下载模型」，等待进度完成与 SHA-256 校验通过。
 2. 点击「加载模型」，等待 llama.cpp 初始化完成（首次加载可能需要数十秒）。
-3. 回到「对话」页，输入消息发送，查看流式输出与每条消息的真实指标。
+3. 回到「对话」页（默认端侧引擎），输入消息发送，查看流式输出与每条消息的真实指标。
 4. 生成中可「停止生成」；切到后台再回前台会自动释放并重新加载模型。
 5. 下载完成后开启飞行模式，可验证端侧离线多轮对话。
+6. 打开「设置」页，点击「百炼预设」或手动填写端点/模型，输入你自己的 API Key 并点击「保存配置」；端点与模型保存在本地配置，Key 仅写入系统安全存储。
+7. 回到「对话」页切到「云端」，发送消息可看到逐段流式输出；生成中可停止；填入错误 Key 会得到可读的 401 鉴权错误且不丢失已发送消息。
 
 ## 已知限制
 
-- 会话持久化（F10）、生成式 UI（F6）、路由与云端（M3–M4）、Benchmark 看板（F7）尚未实现。
+- 会话持久化（F10）、生成式 UI（F6）、路由决策与自动降级（M4）、Benchmark 看板（F7）尚未实现。
+- 云端 token 数与生成速度仅在服务端返回 `usage` 时展示，否则显示为 0；云端 `response_format` 约束解码在 M5 接入。
 - 上下文压缩（F8）与推理参数实验（F9）在 M6 实现；当前多轮请求直接携带完整历史。
 - 后台自动释放模型仅在模型已加载驻留时触发；下载/加载中间态切后台不会硬打断。
 - iOS 模拟器不支持 llama.rn 的 Metal 后端，不能作为端侧推理性能与 GPU 能力验收环境。
