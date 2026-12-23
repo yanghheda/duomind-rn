@@ -1,0 +1,311 @@
+/**
+ * 对话页：端侧多轮对话界面，负责消息气泡、流式展示、输入发送/停止与指标呈现。
+ * 路由徽标、云端引擎与会话持久化属于后续里程碑，不在此实现。
+ */
+
+import { useNavigation } from '@react-navigation/native';
+import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
+import { useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import type { ScrollViewInstance, ViewInstance } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { ErrorBanner } from '../components/ScreenState';
+import { useChatStore, type ChatMessageRecord } from '../store/useChatStore';
+import { useModelStore } from '../store/useModelStore';
+import { formatDuration, formatTokensPerSecond } from '../utils/format';
+
+type MainTabParamList = {
+  对话: undefined;
+  模型: undefined;
+  基准: undefined;
+  设置: undefined;
+};
+
+type ChatNavigation = BottomTabNavigationProp<MainTabParamList>;
+
+function MessageBubble({ message }: { message: ChatMessageRecord }) {
+  if (message.role === 'user') {
+    return (
+      <View style={styles.userBubble}>
+        <Text selectable style={styles.userText}>
+          {message.content}
+        </Text>
+      </View>
+    );
+  }
+  if (message.role === 'system') {
+    return null;
+  }
+  const isStreaming = message.status === 'streaming';
+  return (
+    <View style={styles.assistantBubble}>
+      <Text style={styles.roleLabel}>端侧输出</Text>
+      {message.content.length > 0 ? (
+        <Text selectable style={styles.assistantText}>
+          {message.content}
+          {isStreaming ? <Text style={styles.cursor}>▍</Text> : null}
+        </Text>
+      ) : isStreaming ? (
+        <View style={styles.waitingRow}>
+          <ActivityIndicator color="#175CD3" size="small" />
+          <Text style={styles.placeholder}>等待首个 token…</Text>
+        </View>
+      ) : null}
+      {message.status === 'stopped' ? (
+        <Text style={styles.stoppedText}>已停止，保留已生成内容。</Text>
+      ) : null}
+      {message.status === 'error' ? (
+        <Text style={styles.messageError}>{message.error ?? '本次生成失败，请重试。'}</Text>
+      ) : null}
+      {message.metrics ? (
+        <View style={styles.metricsBox}>
+          <Text style={styles.metricsTitle}>本次真实采集</Text>
+          <Text style={styles.metricsText}>TTFT：{formatDuration(message.metrics.ttftMs)}</Text>
+          <Text style={styles.metricsText}>总耗时：{formatDuration(message.metrics.totalMs)}</Text>
+          <Text style={styles.metricsText}>
+            生成速度：{formatTokensPerSecond(message.metrics.tokensPerSec)}
+          </Text>
+          <Text style={styles.metricsText}>
+            prompt / completion tokens：{message.metrics.promptTokens} /{' '}
+            {message.metrics.completionTokens}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+export default function ChatScreen() {
+  const navigation = useNavigation<ChatNavigation>();
+  const messages = useChatStore((state) => state.messages);
+  const input = useChatStore((state) => state.input);
+  const isGenerating = useChatStore((state) => state.isGenerating);
+  const error = useChatStore((state) => state.error);
+  const setInput = useChatStore((state) => state.setInput);
+  const sendMessage = useChatStore((state) => state.sendMessage);
+  const stop = useChatStore((state) => state.stop);
+  const clearConversation = useChatStore((state) => state.clearConversation);
+  const clearError = useChatStore((state) => state.clearError);
+  const loadedModelId = useModelStore((state) => state.loadedModelId);
+  const modelPhase = useModelStore((state) => state.phase);
+
+  const scrollRef = useRef<ScrollViewInstance>(null);
+  const rootRef = useRef<ViewInstance>(null);
+  // 顶部导航 Header 高度未知，用根视图在窗口中的 Y 偏移作为键盘避让补偿，避免输入框被键盘遮挡。
+  const [keyboardOffset, setKeyboardOffset] = useState(0);
+
+  const isReady = loadedModelId !== null && modelPhase === 'loaded';
+  const canSend = input.trim().length > 0;
+
+  const handleRootLayout = () => {
+    rootRef.current?.measureInWindow((_x, y) => {
+      setKeyboardOffset((current) => (Math.abs(current - y) < 1 ? current : y));
+    });
+  };
+
+  const handleContentSizeChange = () => {
+    scrollRef.current?.scrollToEnd({ animated: false });
+  };
+
+  return (
+    <View ref={rootRef} style={styles.root} onLayout={handleRootLayout}>
+      <SafeAreaView edges={['bottom']} style={styles.safeArea}>
+        <KeyboardAvoidingView
+          style={styles.container}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          keyboardVerticalOffset={keyboardOffset}
+        >
+          <View style={styles.statusRow}>
+            <View style={[styles.dot, isReady ? styles.dotReady : styles.dotIdle]} />
+            <Text style={styles.statusText}>
+              {isReady ? '端侧模型已就绪' : '端侧模型未加载'}
+              {isGenerating ? ' · 正在生成…' : ''}
+            </Text>
+            <Pressable onPress={() => navigation.navigate('模型')} hitSlop={8}>
+              <Text style={styles.linkText}>去模型页</Text>
+            </Pressable>
+          </View>
+
+          <ScrollView
+            ref={scrollRef}
+            style={styles.list}
+            contentContainerStyle={[
+              styles.messagesContent,
+              messages.length === 0 ? styles.emptyContent : null,
+            ]}
+            keyboardShouldPersistTaps="handled"
+            onContentSizeChange={handleContentSizeChange}
+          >
+            {messages.length === 0 ? (
+              <View style={styles.emptyState}>
+                <Text style={styles.emptyTitle}>开始端侧对话</Text>
+                <Text style={styles.emptyText}>
+                  模型加载后可离线多轮对话，支持流式输出、随时停止与清空会话。
+                </Text>
+              </View>
+            ) : (
+              messages.map((message) => <MessageBubble key={message.id} message={message} />)
+            )}
+          </ScrollView>
+
+          <View style={styles.footer}>
+            <ErrorBanner message={error} />
+            {error ? (
+              <Pressable onPress={clearError} style={styles.clearErrorButton}>
+                <Text style={styles.clearErrorText}>关闭错误提示</Text>
+              </Pressable>
+            ) : null}
+
+            <View style={styles.inputRow}>
+              <TextInput
+                value={input}
+                onChangeText={setInput}
+                editable={!isGenerating}
+                multiline
+                placeholder="输入消息，端侧模型离线推理…"
+                placeholderTextColor="#98A2B3"
+                style={styles.input}
+              />
+              {isGenerating ? (
+                <Pressable
+                  style={[styles.actionButton, styles.stopButton]}
+                  onPress={() => void stop()}
+                >
+                  <Text style={styles.actionText}>停止生成</Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  style={[
+                    styles.actionButton,
+                    styles.sendButton,
+                    canSend ? null : styles.sendButtonMuted,
+                  ]}
+                  onPress={() => void sendMessage()}
+                >
+                  <Text style={styles.actionText}>发送</Text>
+                </Pressable>
+              )}
+            </View>
+
+            {!isReady && !isGenerating ? (
+              <Text style={styles.hintText}>端侧模型未加载，发送前请先到模型页下载并加载。</Text>
+            ) : null}
+
+            {!isGenerating && messages.length > 0 ? (
+              <Pressable style={styles.clearButton} onPress={clearConversation}>
+                <Text style={styles.clearText}>清空对话</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </KeyboardAvoidingView>
+      </SafeAreaView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: '#F8FAFC' },
+  safeArea: { flex: 1 },
+  container: { flex: 1 },
+  statusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E4E7EC',
+  },
+  dot: { width: 8, height: 8, borderRadius: 4 },
+  dotReady: { backgroundColor: '#12B76A' },
+  dotIdle: { backgroundColor: '#98A2B3' },
+  statusText: { flex: 1, fontSize: 13, color: '#475467' },
+  linkText: { fontSize: 13, color: '#175CD3', fontWeight: '600' },
+  list: { flex: 1 },
+  messagesContent: { padding: 16, gap: 12, paddingBottom: 24 },
+  emptyContent: { flexGrow: 1, justifyContent: 'center' },
+  emptyState: { alignItems: 'center', gap: 8, paddingHorizontal: 24 },
+  emptyTitle: { fontSize: 18, fontWeight: '700', color: '#101828' },
+  emptyText: { fontSize: 14, color: '#667085', textAlign: 'center', lineHeight: 21 },
+  userBubble: {
+    alignSelf: 'flex-end',
+    maxWidth: '85%',
+    backgroundColor: '#175CD3',
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  userText: { color: '#FFFFFF', fontSize: 15, lineHeight: 22 },
+  assistantBubble: {
+    alignSelf: 'flex-start',
+    maxWidth: '92%',
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#E4E7EC',
+    borderRadius: 14,
+    padding: 14,
+    gap: 10,
+  },
+  roleLabel: { fontSize: 11, fontWeight: '700', color: '#98A2B3', letterSpacing: 0.4 },
+  assistantText: { fontSize: 16, lineHeight: 25, color: '#101828' },
+  cursor: { color: '#175CD3', fontSize: 16 },
+  waitingRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  placeholder: { fontSize: 14, lineHeight: 21, color: '#98A2B3' },
+  stoppedText: { fontSize: 13, color: '#B54708' },
+  messageError: { fontSize: 13, lineHeight: 20, color: '#B42318' },
+  metricsBox: { backgroundColor: '#F2F4F7', borderRadius: 10, padding: 10, gap: 4 },
+  metricsTitle: { fontSize: 12, fontWeight: '700', color: '#344054', marginBottom: 2 },
+  metricsText: { fontSize: 12, color: '#475467' },
+  footer: {
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 10,
+    gap: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#E4E7EC',
+    backgroundColor: '#FFFFFF',
+  },
+  clearErrorButton: { alignSelf: 'flex-start' },
+  clearErrorText: { color: '#B42318', fontSize: 13, fontWeight: '600' },
+  inputRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 8 },
+  input: {
+    flex: 1,
+    minHeight: 44,
+    maxHeight: 120,
+    borderWidth: 1,
+    borderColor: '#D0D5DD',
+    borderRadius: 12,
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 15,
+    lineHeight: 21,
+    color: '#101828',
+    textAlignVertical: 'top',
+  },
+  actionButton: {
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    minWidth: 84,
+    alignItems: 'center',
+  },
+  sendButton: { backgroundColor: '#175CD3' },
+  sendButtonMuted: { backgroundColor: '#84ADEA' },
+  stopButton: { backgroundColor: '#B42318' },
+  actionText: { color: '#FFFFFF', fontSize: 15, fontWeight: '700' },
+  hintText: { fontSize: 12, color: '#B54708', lineHeight: 18 },
+  clearButton: { alignSelf: 'flex-start', paddingVertical: 2 },
+  clearText: { color: '#667085', fontSize: 13 },
+});
