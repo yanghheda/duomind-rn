@@ -21,10 +21,22 @@ import { ErrorBanner, NoticeBanner } from '../components/ScreenState';
 import type { CloudConfig } from '../engines/types';
 import { BAILIAN_ENDPOINT, DEFAULT_CLOUD_MODEL } from '../services/settingsStorage';
 import { useChatStore } from '../store/useChatStore';
-import { useSettingsStore } from '../store/useSettingsStore';
+import { useSettingsStore, type EngineMode } from '../store/useSettingsStore';
 
 const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
 const DEEPSEEK_MODEL = 'deepseek-chat';
+
+const ENGINE_MODE_OPTIONS: readonly { value: EngineMode; label: string }[] = [
+  { value: 'auto', label: '自动' },
+  { value: 'local', label: '端侧' },
+  { value: 'cloud', label: '云端' },
+];
+
+const ENGINE_MODE_HINT: Record<EngineMode, string> = {
+  auto: '对话页按隐私、网络、任务复杂度与设备能力自动选择引擎，失败时自动降级一次。',
+  local: '对话页强制优先使用端侧引擎（手动指定）；不可用时按路由矩阵回落。',
+  cloud: '对话页强制优先使用云端引擎（手动指定）；不可用时按路由矩阵回落。',
+};
 
 interface Preset {
   label: string;
@@ -82,7 +94,7 @@ function SettingsForm({ initialConfig }: { initialConfig: CloudConfig }) {
     setSavedReady(false);
   };
 
-  const handleModeChange = (mode: 'local' | 'cloud') => {
+  const handleModeChange = (mode: EngineMode) => {
     if (isGenerating || engineMode === mode) {
       return;
     }
@@ -94,43 +106,28 @@ function SettingsForm({ initialConfig }: { initialConfig: CloudConfig }) {
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>当前对话引擎</Text>
         <View style={styles.segmentRow}>
-          <Pressable
-            disabled={isGenerating}
-            onPress={() => handleModeChange('local')}
-            style={[
-              styles.segment,
-              engineMode === 'local' && styles.segmentActive,
-              isGenerating && styles.segmentDisabled,
-            ]}
-          >
-            <Text
-              style={[styles.segmentText, engineMode === 'local' && styles.segmentTextActive]}
-            >
-              端侧
-            </Text>
-          </Pressable>
-          <Pressable
-            disabled={isGenerating}
-            onPress={() => handleModeChange('cloud')}
-            style={[
-              styles.segment,
-              engineMode === 'cloud' && styles.segmentActive,
-              isGenerating && styles.segmentDisabled,
-            ]}
-          >
-            <Text
-              style={[styles.segmentText, engineMode === 'cloud' && styles.segmentTextActive]}
-            >
-              云端
-            </Text>
-          </Pressable>
+          {ENGINE_MODE_OPTIONS.map((option) => {
+            const isActive = engineMode === option.value;
+            return (
+              <Pressable
+                key={option.value}
+                disabled={isGenerating}
+                onPress={() => handleModeChange(option.value)}
+                style={[
+                  styles.segment,
+                  isActive && styles.segmentActive,
+                  isGenerating && styles.segmentDisabled,
+                ]}
+              >
+                <Text style={[styles.segmentText, isActive && styles.segmentTextActive]}>
+                  {option.label}
+                </Text>
+              </Pressable>
+            );
+          })}
         </View>
         <Text style={styles.metaText}>
-          {isGenerating
-            ? '正在生成中，暂不能切换引擎。'
-            : engineMode === 'cloud'
-              ? '对话页将使用云端引擎；未配置完成时会提示先完成设置。'
-              : '对话页将使用端侧引擎；需先在模型页下载并加载模型。'}
+          {isGenerating ? '正在生成中，暂不能切换引擎。' : ENGINE_MODE_HINT[engineMode]}
         </Text>
       </View>
 
@@ -222,8 +219,8 @@ function SettingsForm({ initialConfig }: { initialConfig: CloudConfig }) {
 
       <Text style={styles.footnote}>
         请求使用 OpenAI 兼容协议（stream: true，带 stream_options.include_usage），逐段流式解析
-        SSE；只有服务端返回 usage 时才展示真实 token 数与速度。路由决策、引擎徽标与自动降级在
-        M4 接入，Benchmark 落库在 M6 接入。
+        SSE；只有服务端返回 usage 时才展示真实 token 数与速度。路由决策、引擎徽标与双向降级已接入，
+        生成式 UI 在 M5 接入，Benchmark 落库在 M6 接入。
       </Text>
     </>
   );

@@ -17,7 +17,7 @@ export const BAILIAN_ENDPOINT =
   'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions';
 export const DEFAULT_CLOUD_MODEL = 'qwen4-35b-a3b';
 
-export type EngineMode = 'local' | 'cloud';
+export type EngineMode = 'auto' | 'local' | 'cloud';
 
 export interface CloudSettingsRecord {
   endpoint: string;
@@ -34,11 +34,11 @@ export interface LoadedCloudSettings {
 export const DEFAULT_CLOUD_SETTINGS: CloudSettingsRecord = {
   endpoint: BAILIAN_ENDPOINT,
   model: DEFAULT_CLOUD_MODEL,
-  engineMode: 'local',
+  engineMode: 'auto',
 };
 
 function isEngineMode(value: unknown): value is EngineMode {
-  return value === 'local' || value === 'cloud';
+  return value === 'auto' || value === 'local' || value === 'cloud';
 }
 
 function settingsDirectory(): string {

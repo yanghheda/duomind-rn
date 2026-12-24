@@ -16,6 +16,8 @@ export type AppErrorCode =
   | 'cloud_not_configured'
   | 'cloud_unauthorized'
   | 'cloud_request_failed'
+  | 'route_unavailable'
+  | 'intent_parse_fail'
   | 'unknown';
 
 export class AppError extends Error {

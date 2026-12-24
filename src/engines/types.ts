@@ -72,6 +72,49 @@ export interface RouteDecision {
   reason: RouteReason;
 }
 
+/** 单次路由尝试开始事件：reset 为 true 表示切换引擎降级重试，客户端需清空上一次半成品输出。 */
+export interface RouteAttemptEvent {
+  engine: EngineId;
+  reason: RouteReason;
+  fallbackFrom?: RouteDecision;
+  reset: boolean;
+}
+
+/** 单次尝试结果校验：生成式 UI 结构化输出解析失败时返回 ok=false 与可读原因。 */
+export type RouteResultValidation = { ok: true } | { ok: false; error: string };
+
+/** 结构化输出最终兜底信息：全部尝试都未通过校验时随原文返回，供 UI 提示。 */
+export interface IntentFallbackInfo {
+  /** 每次校验失败的引擎与原因（按发生顺序）。 */
+  errors: { engine: EngineId; error: string }[];
+  /** 降级尝试发生运行时异常时的可读摘要，不影响原文展示。 */
+  fallbackError?: string;
+}
+
+/** 对话层发起一次路由请求所需的参数与回调。 */
+export interface RouteChatRequest {
+  messages: ChatMessage[];
+  /** 用户最新一条输入，用于规则意图分类。 */
+  userText: string;
+  userOverride: RouteContext['userOverride'];
+  options: ChatOptions;
+  onAttemptStart: (event: RouteAttemptEvent) => void;
+  onChunk: (chunk: StreamChunk) => void;
+  /** 可选：每次尝试成功后校验输出（如 UI Intent 解析），失败按路由矩阵降级。 */
+  validateResult?: (text: string) => RouteResultValidation;
+}
+
+/** 一次路由请求的最终结果：engine/reason 为最终成功尝试的值。 */
+export interface RouteChatResult {
+  text: string;
+  metrics: InferenceMetrics;
+  engine: EngineId;
+  reason: RouteReason;
+  fallbackFrom?: RouteDecision;
+  /** 仅结构化输出校验最终仍失败时存在，表示原文兜底展示。 */
+  intentFallback?: IntentFallbackInfo;
+}
+
 export type UIIntent =
   | { type: 'markdown'; content: string }
   | {

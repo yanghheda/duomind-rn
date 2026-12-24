@@ -1,6 +1,8 @@
 /**
- * 对话页：端侧多轮对话界面，负责消息气泡、流式展示、输入发送/停止与指标呈现。
- * 路由徽标、云端引擎与会话持久化属于后续里程碑，不在此实现。
+ * 对话页：负责消息气泡、流式展示、输入发送/停止、路由徽标、指标呈现与生成式 UI 渲染。
+ * 自动模式下由路由层决定端侧/云端，手动模式对应 manual_override；
+ * 每条 assistant 消息展示最终引擎徽标与 route reason；结构化输出通过 GenerativeRenderer 渲染，
+ * 解析失败时保留原文 Markdown 展示并提示。
  */
 
 import { useNavigation } from '@react-navigation/native';
@@ -20,7 +22,10 @@ import {
 import type { ScrollViewInstance, ViewInstance } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { EngineBadge } from '../components/EngineBadge';
 import { ErrorBanner } from '../components/ScreenState';
+import { GenerativeRenderer } from '../generative-ui/GenerativeRenderer';
+import { useNetworkStatus } from '../hooks/useNetworkStatus';
 import { useChatStore, type ChatMessageRecord } from '../store/useChatStore';
 import { useModelStore } from '../store/useModelStore';
 import { useSettingsStore, type EngineMode } from '../store/useSettingsStore';
@@ -34,6 +39,37 @@ type MainTabParamList = {
 };
 
 type ChatNavigation = BottomTabNavigationProp<MainTabParamList>;
+
+const ENGINE_MODE_OPTIONS: readonly { value: EngineMode; label: string }[] = [
+  { value: 'auto', label: '自动' },
+  { value: 'local', label: '端侧' },
+  { value: 'cloud', label: '云端' },
+];
+
+const EXAMPLE_PROMPTS: readonly { label: string; text: string }[] = [
+  { label: '确认卡片', text: '记一笔午饭 35 元' },
+  { label: '支出图表', text: '看看我这个月花了多少，生成支出图表' },
+  { label: '天气卡片', text: '今天上海天气怎么样' },
+  { label: '行程卡片', text: '帮我规划上海周末两日游' },
+  { label: '列表卡片', text: '对比一下这两款耳机' },
+  { label: 'Markdown', text: '用三句话解释 KV Cache' },
+];
+
+function formatFallbackDetail(message: ChatMessageRecord): string {
+  const fallback = message.intentFallback;
+  if (!fallback) {
+    return '';
+  }
+  const details: string[] = [];
+  const lastError = fallback.errors[fallback.errors.length - 1];
+  if (lastError) {
+    details.push(lastError.error);
+  }
+  if (fallback.fallbackError) {
+    details.push(`降级失败：${fallback.fallbackError}`);
+  }
+  return details.length > 0 ? `：${details.join('；')}` : '';
+}
 
 function MessageBubble({ message }: { message: ChatMessageRecord }) {
   if (message.role === 'user') {
@@ -49,11 +85,27 @@ function MessageBubble({ message }: { message: ChatMessageRecord }) {
     return null;
   }
   const isStreaming = message.status === 'streaming';
-  const isCloud = message.engine === 'cloud';
+  const showStructuredPlaceholder = isStreaming && message.expectsStructured && !message.uiIntent;
+  const showRawStructuredFallback =
+    !isStreaming && message.expectsStructured && !message.uiIntent && message.content.length > 0;
+
   return (
     <View style={styles.assistantBubble}>
-      <Text style={styles.roleLabel}>{isCloud ? '云端输出' : '端侧输出'}</Text>
-      {message.content.length > 0 ? (
+      {message.engine ? (
+        <EngineBadge engine={message.engine} reason={message.reason} />
+      ) : (
+        <Text style={styles.roleLabel}>未完成路由</Text>
+      )}
+      {message.uiIntent ? (
+        <GenerativeRenderer intent={message.uiIntent} />
+      ) : showStructuredPlaceholder ? (
+        <View style={styles.waitingRow}>
+          <ActivityIndicator color="#175CD3" size="small" />
+          <Text style={styles.placeholder}>正在生成结构化卡片…</Text>
+        </View>
+      ) : showRawStructuredFallback ? (
+        <GenerativeRenderer intent={{ type: 'markdown', content: message.content }} />
+      ) : message.content.length > 0 ? (
         <Text selectable style={styles.assistantText}>
           {message.content}
           {isStreaming ? <Text style={styles.cursor}>▍</Text> : null}
@@ -63,6 +115,11 @@ function MessageBubble({ message }: { message: ChatMessageRecord }) {
           <ActivityIndicator color="#175CD3" size="small" />
           <Text style={styles.placeholder}>等待首个 token…</Text>
         </View>
+      ) : null}
+      {message.intentFallback ? (
+        <Text style={styles.intentFallbackText}>
+          结构化解析失败，已回退原文展示{formatFallbackDetail(message)}
+        </Text>
       ) : null}
       {message.status === 'stopped' ? (
         <Text style={styles.stoppedText}>已停止，保留已生成内容。</Text>
@@ -104,6 +161,7 @@ export default function ChatScreen() {
   const cloudConfig = useSettingsStore((state) => state.cloudConfig);
   const engineMode = useSettingsStore((state) => state.engineMode);
   const setEngineMode = useSettingsStore((state) => state.setEngineMode);
+  const network = useNetworkStatus();
 
   const scrollRef = useRef<ScrollViewInstance>(null);
   const rootRef = useRef<ViewInstance>(null);
@@ -115,9 +173,31 @@ export default function ChatScreen() {
     cloudConfig.endpoint.trim().length > 0 &&
     cloudConfig.model.trim().length > 0 &&
     cloudConfig.apiKey.trim().length > 0;
-  const isReady = engineMode === 'local' ? isLocalReady : isCloudReady;
+  const isAuto = engineMode === 'auto';
   const isCloud = engineMode === 'cloud';
+  const isReady = isAuto ? isLocalReady || isCloudReady : isCloud ? isCloudReady : isLocalReady;
   const canSend = input.trim().length > 0;
+  const networkLabel = network === 'wifi' ? 'Wi-Fi' : network === 'cellular' ? '蜂窝' : '离线';
+
+  let statusText: string;
+  if (isAuto) {
+    statusText = `自动路由 · 网络：${networkLabel} · 端侧${isLocalReady ? '已就绪' : '未加载'} · 云端${isCloudReady ? '已配置' : '未配置'}`;
+  } else if (isCloud) {
+    statusText = isCloudReady ? '云端配置已就绪' : '云端配置未完成';
+  } else {
+    statusText = isLocalReady ? '端侧模型已就绪' : '端侧模型未加载';
+  }
+  if (isGenerating) {
+    statusText = `${statusText} · 正在生成…`;
+  }
+  const linkTarget: '模型' | '设置' = isAuto
+    ? isLocalReady
+      ? '设置'
+      : '模型'
+    : isCloud
+      ? '设置'
+      : '模型';
+  const linkLabel = linkTarget === '设置' ? '去设置页' : '去模型页';
 
   const handleModeChange = (mode: EngineMode) => {
     if (isGenerating || engineMode === mode) {
@@ -146,60 +226,31 @@ export default function ChatScreen() {
         >
           <View style={styles.header}>
             <View style={styles.segmentRow}>
-              <Pressable
-                disabled={isGenerating}
-                onPress={() => handleModeChange('local')}
-                style={[
-                  styles.segment,
-                  engineMode === 'local' && styles.segmentActive,
-                  isGenerating && styles.segmentDisabled,
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.segmentText,
-                    engineMode === 'local' && styles.segmentTextActive,
-                  ]}
-                >
-                  端侧
-                </Text>
-              </Pressable>
-              <Pressable
-                disabled={isGenerating}
-                onPress={() => handleModeChange('cloud')}
-                style={[
-                  styles.segment,
-                  engineMode === 'cloud' && styles.segmentActive,
-                  isGenerating && styles.segmentDisabled,
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.segmentText,
-                    engineMode === 'cloud' && styles.segmentTextActive,
-                  ]}
-                >
-                  云端
-                </Text>
-              </Pressable>
+              {ENGINE_MODE_OPTIONS.map((option) => {
+                const isActive = engineMode === option.value;
+                return (
+                  <Pressable
+                    key={option.value}
+                    disabled={isGenerating}
+                    onPress={() => handleModeChange(option.value)}
+                    style={[
+                      styles.segment,
+                      isActive && styles.segmentActive,
+                      isGenerating && styles.segmentDisabled,
+                    ]}
+                  >
+                    <Text style={[styles.segmentText, isActive && styles.segmentTextActive]}>
+                      {option.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </View>
             <View style={styles.statusRow}>
               <View style={[styles.dot, isReady ? styles.dotReady : styles.dotIdle]} />
-              <Text style={styles.statusText}>
-                {isCloud
-                  ? isReady
-                    ? '云端配置已就绪'
-                    : '云端配置未完成'
-                  : isReady
-                    ? '端侧模型已就绪'
-                    : '端侧模型未加载'}
-                {isGenerating ? ' · 正在生成…' : ''}
-              </Text>
-              <Pressable
-                onPress={() => navigation.navigate(isCloud ? '设置' : '模型')}
-                hitSlop={8}
-              >
-                <Text style={styles.linkText}>{isCloud ? '去设置页' : '去模型页'}</Text>
+              <Text style={styles.statusText}>{statusText}</Text>
+              <Pressable onPress={() => navigation.navigate(linkTarget)} hitSlop={8}>
+                <Text style={styles.linkText}>{linkLabel}</Text>
               </Pressable>
             </View>
           </View>
@@ -217,13 +268,31 @@ export default function ChatScreen() {
             {messages.length === 0 ? (
               <View style={styles.emptyState}>
                 <Text style={styles.emptyTitle}>
-                  {isCloud ? '开始云端对话' : '开始端侧对话'}
+                  {isAuto ? '开始自动路由对话' : isCloud ? '开始云端对话' : '开始端侧对话'}
                 </Text>
                 <Text style={styles.emptyText}>
-                  {isCloud
-                    ? '云端配置完成后可多轮对话，支持流式输出、随时停止与清空会话。'
-                    : '模型加载后可离线多轮对话，支持流式输出、随时停止与清空会话。'}
+                  {isAuto
+                    ? '自动模式会按隐私、网络、任务复杂度与设备能力选择端侧或云端引擎，失败时自动降级一次。'
+                    : isCloud
+                      ? '云端配置完成后可多轮对话，支持流式输出、随时停止与清空会话。'
+                      : '模型加载后可离线多轮对话，支持流式输出、随时停止与清空会话。'}
                 </Text>
+                <View style={styles.exampleBox}>
+                  <Text style={styles.exampleCaption}>快捷示例（点击直接发送，覆盖 6 种生成式 UI 组件）</Text>
+                  <View style={styles.exampleRow}>
+                    {EXAMPLE_PROMPTS.map((example) => (
+                      <Pressable
+                        key={example.label}
+                        disabled={isGenerating}
+                        onPress={() => void sendMessage(example.text)}
+                        style={[styles.exampleChip, isGenerating && styles.exampleChipDisabled]}
+                      >
+                        <Text style={styles.exampleLabel}>{example.label}</Text>
+                        <Text style={styles.exampleText}>{example.text}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
               </View>
             ) : (
               messages.map((message) => <MessageBubble key={message.id} message={message} />)
@@ -245,7 +314,11 @@ export default function ChatScreen() {
                 editable={!isGenerating}
                 multiline
                 placeholder={
-                  isCloud ? '输入消息，云端模型流式回复…' : '输入消息，端侧模型离线推理…'
+                  isAuto
+                    ? '输入消息，自动选择端侧或云端…'
+                    : isCloud
+                      ? '输入消息，云端模型流式回复…'
+                      : '输入消息，端侧模型离线推理…'
                 }
                 placeholderTextColor="#98A2B3"
                 style={styles.input}
@@ -273,9 +346,11 @@ export default function ChatScreen() {
 
             {!isReady && !isGenerating ? (
               <Text style={styles.hintText}>
-                {isCloud
-                  ? '云端配置未完成，发送前请先到设置页填写端点、模型与 API Key。'
-                  : '端侧模型未加载，发送前请先到模型页下载并加载。'}
+                {isAuto
+                  ? '端侧模型未加载且云端配置未完成，发送前请先加载端侧模型或到设置页配置云端。'
+                  : isCloud
+                    ? '云端配置未完成，发送前请先到设置页填写端点、模型与 API Key。'
+                    : '端侧模型未加载，发送前请先到模型页下载并加载。'}
               </Text>
             ) : null}
 
@@ -332,6 +407,21 @@ const styles = StyleSheet.create({
   emptyState: { alignItems: 'center', gap: 8, paddingHorizontal: 24 },
   emptyTitle: { fontSize: 18, fontWeight: '700', color: '#101828' },
   emptyText: { fontSize: 14, color: '#667085', textAlign: 'center', lineHeight: 21 },
+  exampleBox: { marginTop: 8, width: '100%', gap: 8 },
+  exampleCaption: { fontSize: 12, color: '#667085', textAlign: 'center' },
+  exampleRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8 },
+  exampleChip: {
+    borderWidth: 1,
+    borderColor: '#D0D5DD',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    backgroundColor: '#FFFFFF',
+    maxWidth: '100%',
+  },
+  exampleChipDisabled: { opacity: 0.5 },
+  exampleLabel: { fontSize: 11, fontWeight: '700', color: '#175CD3' },
+  exampleText: { fontSize: 12, color: '#344054', marginTop: 1 },
   userBubble: {
     alignSelf: 'flex-end',
     maxWidth: '85%',
@@ -357,6 +447,7 @@ const styles = StyleSheet.create({
   waitingRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   placeholder: { fontSize: 14, lineHeight: 21, color: '#98A2B3' },
   stoppedText: { fontSize: 13, color: '#B54708' },
+  intentFallbackText: { fontSize: 12, lineHeight: 18, color: '#B54708' },
   messageError: { fontSize: 13, lineHeight: 20, color: '#B42318' },
   metricsBox: { backgroundColor: '#F2F4F7', borderRadius: 10, padding: 10, gap: 4 },
   metricsTitle: { fontSize: 12, fontWeight: '700', color: '#344054', marginBottom: 2 },

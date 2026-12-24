@@ -222,9 +222,10 @@ export const cloudEngine: InferenceEngine = {
         temperature: options.temperature ?? DEFAULT_TEMPERATURE,
         max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
         stream_options: { include_usage: true },
+        // 结构化请求启用 OpenAI 兼容 JSON mode；字段约束由系统提示词中的 JSON Schema 承载。
+        ...(options.responseSchema ? { response_format: { type: 'json_object' as const } } : {}),
       };
 
-      // responseSchema 的云端 JSON 约束在 M5 接入，本里程碑不提前处理。
       const response = await expoFetch(config.endpoint, {
         method: 'POST',
         headers: {

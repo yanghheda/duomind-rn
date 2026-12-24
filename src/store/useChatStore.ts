@@ -1,14 +1,28 @@
 /**
  * 多轮对话状态：消息列表、流式增量追加、停止生成、清空会话与错误落地。
- * M3 起按设置页选择的手动引擎（端侧/云端）经统一 InferenceEngine 接口调用；
- * 路由决策、引擎徽标 reason 与会话持久化属于后续里程碑，不在此提前实现。
+ * M4 起对话层统一经 InferenceRouter 路由执行，由路由层完成就绪判定、决策与一次性降级；
+ * M5 起按 UI 请求计划注入系统提示词、结构化 Schema 与解析校验，并保存生成式 UI 展示状态。
  */
 
 import { create } from 'zustand';
 
-import { getEngineById } from '../engines';
-import type { ChatMessage, EngineId, InferenceMetrics, StreamChunk } from '../engines/types';
-import { getLoadedModel } from '../model/ModelManager';
+import type {
+  ChatMessage,
+  EngineId,
+  InferenceMetrics,
+  IntentFallbackInfo,
+  RouteAttemptEvent,
+  RouteReason,
+  StreamChunk,
+} from '../engines/types';
+import { planUiRequest } from '../generative-ui/intentPlanner';
+import { buildSystemPrompt } from '../generative-ui/prompt';
+import {
+  buildIntentJsonSchema,
+  parseIntentOutput,
+  type UIIntent,
+} from '../generative-ui/protocol';
+import { abortActiveRoute, routeChat } from '../router/InferenceRouter';
 import { useSettingsStore } from './useSettingsStore';
 import { getErrorMessage, isCanceledError } from '../utils/errors';
 
@@ -22,22 +36,27 @@ export interface ChatMessageRecord {
   status: ChatMessageStatus;
   error?: string;
   metrics?: InferenceMetrics;
-  /** 本条 assistant 消息使用的引擎，流式阶段先标记，完成后以 metrics.engine 为准。 */
+  /** 本条 assistant 消息最终使用的引擎；流式阶段随路由尝试更新。 */
   engine?: EngineId;
+  /** 本条 assistant 消息的路由原因文案来源。 */
+  reason?: RouteReason;
+  /** 最终解析成功的生成式 UI 意图；解析失败或未完成时为空。 */
+  uiIntent?: UIIntent;
+  /** 结构化解析失败时是否回退原文展示及失败明细。 */
+  intentFallback?: IntentFallbackInfo;
+  /** 是否按结构化 UI 请求发送，用于流式占位与停止/错误兜底展示。 */
+  expectsStructured?: boolean;
 }
 
-const SYSTEM_PROMPT = '你是 DuoMind 的助手，请直接、简洁地回答。';
 const MAX_TOKENS = 512;
+// 结构化卡片包含嵌套数组与中文字段，768 token 易在列表卡片中被截断成非法 JSON。
+const STRUCTURED_MAX_TOKENS = 2048;
 const TEMPERATURE = 0.7;
-const LOCAL_NOT_READY_MESSAGE = '端侧模型尚未加载，请先到模型页下载并加载。';
-const CLOUD_NOT_READY_MESSAGE =
-  '云端配置不完整，请先到设置页填写端点、模型与 API Key。';
 
 interface ChatState {
   messages: ChatMessageRecord[];
   input: string;
   isGenerating: boolean;
-  activeEngineId: EngineId | null;
   error: string | null;
   controller: AbortController | null;
   runId: number;
@@ -61,8 +80,9 @@ function createMessageId(prefix: ChatMessageRole): string {
 function buildHistory(
   messages: ChatMessageRecord[],
   pendingUserContent: string,
+  systemPrompt: string,
 ): ChatMessage[] {
-  const history: ChatMessage[] = [{ role: 'system', content: SYSTEM_PROMPT }];
+  const history: ChatMessage[] = [{ role: 'system', content: systemPrompt }];
   for (const message of messages) {
     if (message.role !== 'user' && message.role !== 'assistant') {
       continue;
@@ -76,15 +96,10 @@ function buildHistory(
   return history;
 }
 
-function notReadyMessage(engineId: EngineId): string {
-  return engineId === 'cloud' ? CLOUD_NOT_READY_MESSAGE : LOCAL_NOT_READY_MESSAGE;
-}
-
 export const useChatStore = create<ChatState>((set, get) => ({
   messages: [],
   input: '',
   isGenerating: false,
-  activeEngineId: null,
   error: null,
   controller: null,
   runId: 0,
@@ -101,17 +116,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
 
-    const engineId = useSettingsStore.getState().engineMode;
-    const engine = getEngineById(engineId);
-    if (!(await engine.isReady())) {
-      set({ error: notReadyMessage(engineId) });
-      return;
-    }
-    // isReady 为异步，期间可能已有新请求启动。
-    if (get().isGenerating || get().controller) {
-      return;
-    }
-
     const runId = ++nextRunId;
     const controller = new AbortController();
     const userMessage: ChatMessageRecord = {
@@ -121,21 +125,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
       status: 'done',
     };
     const assistantId = createMessageId('assistant');
+    const plan = planUiRequest(content);
     const assistantMessage: ChatMessageRecord = {
       id: assistantId,
       role: 'assistant',
       content: '',
       status: 'streaming',
-      engine: engineId,
+      expectsStructured: plan.expectsStructured,
     };
-    const history = buildHistory(state.messages, content);
+    const history = buildHistory(state.messages, content, buildSystemPrompt(plan));
+    const userOverride = useSettingsStore.getState().engineMode;
 
     set({
       messages: [...state.messages, userMessage, assistantMessage],
       input: '',
       error: null,
       isGenerating: true,
-      activeEngineId: engineId,
       controller,
       runId,
     });
@@ -154,34 +159,76 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }));
     };
 
+    const handleAttemptStart = (event: RouteAttemptEvent) => {
+      if (get().runId !== runId) {
+        return;
+      }
+      if (event.reset) {
+        // 降级切换引擎：丢弃上一次尝试的半成品，避免最终消息重复或拼接错乱。
+        accumulated = '';
+      }
+      updateAssistant((message) => ({
+        ...message,
+        engine: event.engine,
+        reason: event.reason,
+        content: accumulated,
+        status: 'streaming',
+        error: undefined,
+        uiIntent: undefined,
+        intentFallback: undefined,
+      }));
+    };
+
+    const handleChunk = (chunk: StreamChunk) => {
+      if (controller.signal.aborted || get().runId !== runId || chunk.done) {
+        return;
+      }
+      if (chunk.delta.length === 0) {
+        return;
+      }
+      accumulated += chunk.delta;
+      updateAssistant((message) => ({
+        ...message,
+        content: accumulated,
+        status: 'streaming',
+      }));
+    };
+
     try {
-      const result = await engine.chat(
-        history,
-        { signal: controller.signal, maxTokens: MAX_TOKENS, temperature: TEMPERATURE },
-        (chunk: StreamChunk) => {
-          if (controller.signal.aborted || get().runId !== runId || chunk.done) {
-            return;
-          }
-          if (chunk.delta.length === 0) {
-            return;
-          }
-          accumulated += chunk.delta;
-          updateAssistant((message) => ({
-            ...message,
-            content: accumulated,
-            status: 'streaming',
-          }));
+      const result = await routeChat({
+        messages: history,
+        userText: content,
+        userOverride,
+        options: {
+          signal: controller.signal,
+          maxTokens: plan.expectsStructured ? STRUCTURED_MAX_TOKENS : MAX_TOKENS,
+          temperature: TEMPERATURE,
+          ...(plan.expectsStructured
+            ? { responseSchema: buildIntentJsonSchema(plan.expectedTypes) }
+            : {}),
         },
-      );
+        validateResult: plan.expectsStructured
+          ? (text) => {
+              const parsed = parseIntentOutput(text, true);
+              return parsed.ok ? { ok: true } : { ok: false, error: parsed.error };
+            }
+          : undefined,
+        onAttemptStart: handleAttemptStart,
+        onChunk: handleChunk,
+      });
       if (get().runId !== runId) {
         return;
       }
       const finalText = result.text.length > 0 ? result.text : accumulated;
+      const parsedFinal = parseIntentOutput(finalText, plan.expectsStructured);
       updateAssistant((message) => ({
         ...message,
         content: finalText,
+        uiIntent: !result.intentFallback && parsedFinal.ok ? parsedFinal.intent : undefined,
+        intentFallback: result.intentFallback,
         metrics: result.metrics,
-        engine: result.metrics.engine,
+        engine: result.engine,
+        reason: result.reason,
         status: 'done',
         error: undefined,
       }));
@@ -189,14 +236,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (get().runId !== runId) {
         return;
       }
-      const modelWasReleased = engineId === 'local' && !getLoadedModel();
-      if (isCanceledError(error) || controller.signal.aborted || modelWasReleased) {
-        // 主动停止，或端侧模型被前后台生命周期释放：保留已生成内容并标记为已停止。
+      if (isCanceledError(error) || controller.signal.aborted) {
+        // 主动停止或前后台生命周期停止：保留已生成内容并标记为已停止。
         updateAssistant((message) => ({
           ...message,
           content: accumulated,
           status: 'stopped',
           error: undefined,
+          uiIntent: undefined,
+          intentFallback: undefined,
         }));
       } else {
         const message = getErrorMessage(error);
@@ -205,11 +253,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           content: accumulated,
           status: 'error',
           error: message,
+          uiIntent: undefined,
+          intentFallback: undefined,
         }));
       }
     } finally {
       if (get().runId === runId) {
-        set({ controller: null, isGenerating: false, activeEngineId: null });
+        set({ controller: null, isGenerating: false });
       }
     }
   },
@@ -221,12 +271,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
     controller.abort();
-    const activeEngineId = get().activeEngineId;
-    if (!activeEngineId) {
-      return;
-    }
     try {
-      await getEngineById(activeEngineId).abort();
+      await abortActiveRoute();
     } catch (error) {
       set({ error: getErrorMessage(error) });
     }
@@ -241,7 +287,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
       messages: [],
       error: null,
       isGenerating: false,
-      activeEngineId: null,
       controller: null,
       runId: nextRunId,
     });
