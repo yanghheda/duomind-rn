@@ -12,15 +12,26 @@ import { Platform } from 'react-native';
 import { AppError, getErrorMessage, toAppError } from '../utils/errors';
 import type { ModelDefinition } from './modelCatalog';
 
-const LOAD_PARAMS = {
-  n_gpu_layers: 99,
-  n_ctx: 4096,
-  cache_type_k: 'q8_0',
-  cache_type_v: 'q8_0',
-} as const;
+const N_GPU_LAYERS = 99;
 
 /** 首次下载 + 校验失败后自动重下一次。 */
 const MAX_CHECKSUM_ATTEMPTS = 2;
+
+/** 推理参数实验：加载端侧上下文时生效的 n_ctx 与 KV Cache 量化开关。 */
+export interface ModelLoadParams {
+  nCtx: number;
+  kvCacheQuantized: boolean;
+}
+
+function buildLoadParams(params: ModelLoadParams) {
+  const kvCacheType = params.kvCacheQuantized ? ('q8_0' as const) : ('f16' as const);
+  return {
+    n_gpu_layers: N_GPU_LAYERS,
+    n_ctx: params.nCtx,
+    cache_type_k: kvCacheType,
+    cache_type_v: kvCacheType,
+  };
+}
 
 export interface DownloadProgress {
   writtenBytes: number;
@@ -43,6 +54,12 @@ export type DownloadResult =
 export interface LoadedModel {
   definition: ModelDefinition;
   localUri: string;
+  /** initLlama 实测加载耗时（毫秒），用于基准看板展示。 */
+  loadDurationMs: number;
+  nCtx: number;
+  kvCacheQuantized: boolean;
+  /** llama.rn context 报告的模型字节数（有效正数时提供），非估算。 */
+  modelFileSizeBytes?: number;
 }
 
 type DownloadIntent = 'none' | 'pause' | 'cancel';
@@ -456,6 +473,7 @@ export async function cancelActiveDownload(model?: ModelDefinition): Promise<voi
 export async function loadModel(
   model: ModelDefinition,
   signal: AbortSignal,
+  params: ModelLoadParams,
 ): Promise<LoadedModel> {
   if (operationLocked) {
     throw new AppError('busy', '模型正在加载或释放，请稍后重试。');
@@ -477,13 +495,23 @@ export async function loadModel(
   operationLocked = true;
   let nextContext: LlamaContext | null = null;
   try {
-    nextContext = await initLlama({ model: localUri, ...LOAD_PARAMS });
+    const loadStartedAt = Date.now();
+    nextContext = await initLlama({ model: localUri, ...buildLoadParams(params) });
+    const loadDurationMs = Date.now() - loadStartedAt;
     if (signal.aborted) {
       // 由下方 catch 统一 release，避免取消路径重复释放原生上下文。
       throw new AppError('canceled', '模型加载已取消，正在释放上下文。');
     }
     context = nextContext;
-    loadedModel = { definition: model, localUri };
+    const modelSize = nextContext.model.size;
+    loadedModel = {
+      definition: model,
+      localUri,
+      loadDurationMs,
+      nCtx: params.nCtx,
+      kvCacheQuantized: params.kvCacheQuantized,
+      ...(typeof modelSize === 'number' && modelSize > 0 ? { modelFileSizeBytes: modelSize } : {}),
+    };
     return loadedModel;
   } catch (error) {
     if (nextContext && !context) {
@@ -495,6 +523,23 @@ export async function loadModel(
     throw toAppError(error, 'load_failed', '模型加载失败，请确认文件完整且设备内存充足。');
   } finally {
     operationLocked = false;
+  }
+}
+
+/** 使用端侧本地分词器统计文本 token 数；上下文不可用或分词失败时返回 null，不做估算。 */
+export async function countTextTokens(text: string): Promise<number | null> {
+  if (text.length === 0) {
+    return 0;
+  }
+  const currentContext = getContext();
+  if (!currentContext) {
+    return null;
+  }
+  try {
+    const result = await currentContext.tokenize(text);
+    return result.tokens.length;
+  } catch {
+    return null;
   }
 }
 

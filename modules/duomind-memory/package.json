@@ -1,0 +1,8 @@
+{
+  "name": "duomind-memory",
+  "version": "1.0.0",
+  "description": "DuoMind 本地进程内存读取模块（iOS resident_size / Android VmRSS）",
+  "main": "index.ts",
+  "license": "MIT",
+  "private": true
+}

@@ -9,6 +9,7 @@ import {
   getLoadedModel,
   trackGeneration,
 } from '../model/ModelManager';
+import { getProcessMemoryMb } from '../services/processMemory';
 import { AppError, toAppError } from '../utils/errors';
 import type {
   ChatMessage,
@@ -136,6 +137,7 @@ export const localEngine: InferenceEngine = {
           result.tokens_predicted ?? result.timings.predicted_n ?? 0;
         const promptTokens =
           result.tokens_evaluated ?? result.timings.prompt_n ?? 0;
+        const memoryMb = await getProcessMemoryMb();
         const metrics: InferenceMetrics = {
           engine: 'local',
           model: loaded.definition.id,
@@ -144,6 +146,7 @@ export const localEngine: InferenceEngine = {
           tokensPerSec: result.timings.predicted_per_second ?? 0,
           promptTokens,
           completionTokens,
+          ...(memoryMb !== null ? { memoryMb } : {}),
         };
         onChunk({ delta: '', done: true });
         // 完整解析失败或解析结果仍包含思考块时，统一在最终文本中剥离 think 标签。

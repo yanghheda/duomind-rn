@@ -13,13 +13,13 @@
 | M3 云端引擎 | CloudEngine、引擎接口归一、设置页（F3） | ✅ 已完成（真机验收通过） |
 | M4 路由与降级 | Router、决策矩阵、徽标、异常演练（F4、F5） | ✅ 已完成（真机验收通过） |
 | M5 生成式 UI | Intent 协议、6 组件、约束解码、兜底（F6） | ✅ 已完成（真机验收通过） |
-| M6 推理优化与看板 | Benchmark 看板、上下文压缩、KV 量化开关（F7、F8、F9） | ⏳ 未开始 |
+| M6 推理优化与看板 | Benchmark 看板、上下文压缩、KV 量化开关（F7、F8、F9） | ✅ 已完成（真机验收通过） |
 | M7 打磨 | 弱网/中断/前后台全场景回归、UI 统一 | ⏳ 未开始 |
 | M8 开源发布 | README（架构图+实测表+GIF）、演示视频、tag v0.1 | ⏳ 未开始 |
 
 ## 功能清单
 
-### 已完成（M1–M5）
+### 已完成（M1–M6）
 
 - **端侧模型管理（F1）**
   - 模型清单内置真实 HuggingFace LFS 元数据：版本号、精确字节数、SHA-256；模型文件运行时不打包进 App。
@@ -55,13 +55,20 @@
   - 系统提示词动态注入协议声明、允许类型字段说明与 JSON Schema（`buildSystemPrompt`）。
   - 引擎约束输出：端侧向 llama.rn 传 `response_format: { type: 'json_schema', json_schema: { schema } }`（内部转 GBNF 约束解码）；云端在结构化请求时传 `response_format: { type: 'json_object' }`，SSE/取消/指标语义不变。
   - 6 种组件与类型安全注册表：`MarkdownIntentView`、`ConfirmCard`、`ExpenseChartCard`、`ItineraryCard`、`ListCard`、`WeatherCard`；`GenerativeRenderer` 只按 `intent.type` 查表渲染，未知类型回退原文展示；新增组件只需扩展 `UIIntent` 与注册表，不改渲染器。
-  - 校验失败处理：路由层每次尝试成功后校验，失败记录一次 `intent_parse_fail`（M5 为内存事件队列 + 警告日志，M6 接入持久化看板）并按路由矩阵降级一次；隐私意图绝不降级云端；最终仍失败时保留已生成原文并返回 `intentFallback`，对话页展示原文 Markdown 与「结构化解析失败，已回退原文展示」提示，不崩溃不白屏。
+  - 校验失败处理：路由层每次尝试成功后校验，失败记录一次 `intent_parse_fail`（已持久化到基准数据文件并在看板展示）并按路由矩阵降级一次；隐私意图绝不降级云端；最终仍失败时保留已生成原文并返回 `intentFallback`，对话页展示原文 Markdown 与「结构化解析失败，已回退原文展示」提示，不崩溃不白屏。
   - 对话页：结构化流式阶段显示「正在生成结构化卡片…」占位，完成后渲染卡片；普通回复流式逐 token 展示并渲染 Markdown；空会话提供覆盖 6 种组件的快捷示例指令。
+- **推理优化与基准看板（F7、F8、F9）**
+  - 推理参数实验：设置页可切换 KV Cache q8_0 / f16、`n_ctx`（2048 / 4096 / 8192）与 temperature（0.2 / 0.5 / 0.7 / 1.0），持久化到 `settings/inference.json`；KV / `n_ctx` 在加载端侧模型时生效，已加载时提供「重新加载端侧模型应用参数」按钮（生成中禁用）；temperature 下一次请求生效。
+  - Benchmark 看板：每次真实完成的主对话与上下文摘要请求自动落库到 `<documentDirectory>/benchmark/metrics.json`（记录上限 500 条，`intent_parse_fail` 上限 200 条，启动恢复、重启保留）；记录设备型号/系统版本/总内存/采集时间、真实 TTFT、tok/s、总耗时、prompt/completion tokens、温度与端侧生效参数；看板按引擎分组展示，端侧另展示真实模型加载耗时、模型文件大小与进程内存；支持同一 prompt 参数前后对比、最近记录、`intent_parse_fail` 明细、清空数据与空态，不预置任何数字。
+  - 进程内存采集：新增本地 Expo 原生模块 `modules/duomind-memory`（不引入第三方依赖），iOS 用 `task_info` 读取 `resident_size`、Android 读取 `/proc/self/status` 的 `VmRSS`；读取失败时 `memoryMb` 留空并在看板标注「未采集」，不估算不编造。内存口径为进程常驻内存（含 GGUF mmap 文件页与 App 本身；iOS 不用 `phys_footprint`，因其不统计 clean 文件映射页会明显低估模型占用）。
+  - 上下文压缩：发送前统计上下文 token（端侧模型已加载用本地分词器真实计数，未加载用保守启发式估算），达到当前 `n_ctx` 70% 且存在可压缩旧消息时自动生成摘要，摘要提示词要求保留金额、数量、日期、时间、地点、人名、待办、物品与结论等关键实体；保留最近 4 条消息，二次压缩合并已有摘要；摘要请求不会递归触发压缩。当前输入或历史含 `private_record` 隐私意图时摘要请求强制端侧且绝不降级云端；摘要失败/取消有可读提示与回退，不阻塞主对话；对话页展示压缩中状态、可展开摘要与上下文 token 用量。
+  - 隐私会话粘性：会话历史中出现过隐私记录后，后续追问（如「总花销多少」「上个月花了多少」）无论是否命中隐私关键词，主对话与摘要请求均按 `private_record` 强制端侧、不降级云端，手动云端模式也不得把隐私历史发往云端；端侧模型未加载时返回可读错误并引导加载端侧模型。
 
 ### 后续里程碑
 
-- **M6**：Benchmark 看板（每次请求落库指标、`intent_parse_fail` 持久化）、上下文压缩、KV Cache q8_0 / n_ctx / temperature 实验开关。
-- **P1**：会话持久化（双份存储）、首次启动演示引导页。
+- **M7**：弱网/中断/前后台全场景回归、UI 统一。
+- **M8**：开源发布（README 架构图+真机实测表+GIF、3 分钟演示视频、tag v0.1）。
+- **P1 剩余**：会话持久化（双份存储）、首次启动演示引导页。
 
 ## 系统架构
 
@@ -85,7 +92,7 @@
 └─────────────────────────────────────────────┘
 ```
 
-当前已实现：表现层（对话页、模型页、设置页、`EngineBadge`）、`useChatStore` / `useModelStore` / `useSettingsStore`、`useModelLifecycle`、路由层（`intentClassifier`、`routingRules`、`InferenceRouter`）、`LocalEngine`、`CloudEngine`（`engines/index.ts` 统一入口）、`ModelManager`、`modelCatalog`、`services/settingsStorage`、`services/network`、`services/deviceCapability`、生成式 UI（`generative-ui/protocol`、`intentPlanner`、`prompt`、`registry`、`GenerativeRenderer`、6 种组件）与 `benchmark/metrics`（M5 仅记录 `intent_parse_fail` 事件）。
+当前已实现：表现层（对话页、模型页、基准页、设置页、`EngineBadge`）、`useChatStore` / `useModelStore` / `useSettingsStore`、`useModelLifecycle`、路由层（`intentClassifier`、`routingRules`、`InferenceRouter`）、`LocalEngine`、`CloudEngine`（`engines/index.ts` 统一入口）、`ModelManager`、`modelCatalog`、`services/settingsStorage`、`services/inferenceSettingsStorage`、`services/processMemory`、`services/network`、`services/deviceCapability`、生成式 UI（`generative-ui/protocol`、`intentPlanner`、`prompt`、`registry`、`GenerativeRenderer`、6 种组件）、上下文压缩（`context/contextCompressor`）、基准数据与看板（`benchmark/metrics`、`benchmark/useBenchmarkStore`）以及本地原生模块 `modules/duomind-memory`。
 
 约束：
 
@@ -98,12 +105,15 @@
 ```
 src/
 ├── benchmark/
-│   └── metrics.ts      # intent_parse_fail 事件记录（M6 接入持久化看板）
+│   ├── metrics.ts      # 请求指标记录、聚合纯函数与 benchmark/metrics.json 持久化
+│   └── useBenchmarkStore.ts # 基准数据 Zustand 快照镜像
 ├── components/        # 统一错误/提示组件、EngineBadge 引擎徽标
+├── context/
+│   └── contextCompressor.ts # token 估算、70% 阈值压缩、摘要提示词与请求历史构建
 ├── engines/
-│   ├── types.ts        # InferenceEngine 接口、路由与共享类型（含 CloudConfig、UIIntent）
+│   ├── types.ts        # InferenceEngine 接口、路由与共享类型（含 CloudConfig、InferenceSettings、UIIntent）
 │   ├── index.ts        # getEngineById 统一引擎入口
-│   ├── LocalEngine.ts  # llama.rn 端侧封装（含 JSON Schema 约束解码）
+│   ├── LocalEngine.ts  # llama.rn 端侧封装（含 JSON Schema 约束解码、真实进程内存采集）
 │   └── CloudEngine.ts  # OpenAI 兼容 SSE 云端封装（expo/fetch，JSON mode）
 ├── generative-ui/
 │   ├── protocol.ts     # UIIntent Zod 校验、输出解析与 JSON Schema 生成
@@ -117,7 +127,7 @@ src/
 │   └── useNetworkStatus.ts  # 网络状态订阅（界面展示）
 ├── model/
 │   ├── modelCatalog.ts  # 模型清单（URL/版本/大小/SHA-256/镜像）
-│   └── ModelManager.ts  # 下载、校验、暂停恢复、加载、释放
+│   └── ModelManager.ts  # 下载、校验、暂停恢复、按参数加载、释放、分词计数
 ├── navigation/        # React Navigation（Native Stack + Bottom Tabs）
 ├── router/
 │   ├── intentClassifier.ts # 规则意图与隐私分级
@@ -126,11 +136,15 @@ src/
 │   └── routeLabels.ts      # 路由原因与意图中文文案
 ├── screens/           # Chat / Model / Benchmark / Settings
 ├── services/
-│   ├── settingsStorage.ts   # 云端配置持久化（Key 走安全存储）
-│   ├── network.ts           # expo-network 网络监听与探测
-│   └── deviceCapability.ts  # expo-device 内存等级判定
+│   ├── settingsStorage.ts       # 云端配置持久化（Key 走安全存储）
+│   ├── inferenceSettingsStorage.ts # 推理参数持久化（settings/inference.json）
+│   ├── processMemory.ts         # 封装本地原生内存模块
+│   ├── network.ts               # expo-network 网络监听与探测
+│   └── deviceCapability.ts      # expo-device 内存等级判定
 ├── store/             # useChatStore / useModelStore / useSettingsStore
 └── utils/             # 错误归一化、格式化
+modules/
+└── duomind-memory/    # 本地 Expo 原生模块：iOS resident_size / Android VmRSS
 ```
 
 ## 技术栈
@@ -149,6 +163,7 @@ src/
 | 结构化校验 | Zod |
 | Markdown 渲染 | `react-native-markdown-display`（PRD 选型，纯 JS） |
 | 文件下载 | expo-file-system（legacy `createDownloadResumable` + 新 API `File.digest`） |
+| 进程内存采集 | 本地 Expo 原生模块 `modules/duomind-memory`（无第三方依赖；iOS `resident_size` / Android `VmRSS`） |
 
 ### 内置模型清单
 
@@ -161,20 +176,34 @@ src/
 
 ## 真机 Benchmark 表
 
-> **口径说明**：所有性能数字必须来自至少一台真机实跑（iOS/Android 真机），禁止估算或编造。当前里程碑尚未完成看板采集，以下表格**暂无真机实测数据**，待 M6 Benchmark 看板落库后如实填入，并标注设备型号、系统版本、模型与量化级别、采样次数与采集时间。
+> **口径说明**：以下全部数字来自 `iPhone 15 Pro Max`（iOS 27.2.1，设备总内存 7656 MB）真机实测，由 App 基准看板自动落库到 `Documents/benchmark/metrics.json` 后导出整理，未做任何估算或美化；表格标注模型与量化级别、KV Cache / n_ctx / temperature、采样次数与采集时间。
+>
+> 内存口径：端侧请求完成后由本地原生模块读取进程常驻内存（iOS `resident_size` / Android `VmRSS`），包含 GGUF mmap 文件页与 App 本身常驻页。首轮验收使用 `phys_footprint` 时读数仅 459–672 MB（明显低于 1211 MB 模型文件），已改为 `resident_size` 并在真机重装复测：q8_0/4096 读数 **1750.7 MB**、f16/2048 读数 **1778.3 MB**，与模型文件量级一致；下表中旧口径行已标注，未重测的小节如实标注。读取失败标注「未采集」，不估算。
 
-### 端侧推理（待采集）
+### 端侧推理（真机实测，Qwen3.5-2B / Q4_K_M，模型文件约 1211 MB）
 
-| 设备型号 | 系统版本 | 模型 / 量化 | 采样次数 | 平均 TTFT | 平均生成速度 | 模型加载耗时 | 内存占用 | 采集时间 |
-|---|---|---|---|---|---|---|---|---|
-| 待真机实测 | 待记录 | Qwen3.5-2B / Q4_K_M | 待采集 | 待实测 | 待实测 | 待实测 | 待实测 | 待采集 |
-| 待真机实测 | 待记录 | Qwen3-1.7B / Q4_K_M | 待采集 | 待实测 | 待实测 | 待实测 | 待实测 | 待采集 |
+| 设备型号 | 系统版本 | 参数设置 | 场景 / prompt | 采样次数 | 平均 TTFT | 平均生成速度 | 平均总耗时 | prompt / completion tokens | 模型加载耗时 | 内存占用（resident_size） | 采集时间 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| iPhone 15 Pro Max | iOS 27.2.1 | KV Cache q8_0 · n_ctx 4096 · temp 0.7 | 用三句话解释 KV Cache | 1 | 165 ms | 29.67 tok/s | 2583 ms | 38 / 72 | 247 ms | 未重测（旧口径 phys_footprint 459.2 MB） | 2026-12-26 01:39:47 |
+| iPhone 15 Pro Max | iOS 27.2.1 | KV Cache f16 · n_ctx 2048 · temp 0.5 | 用三句话解释 KV Cache（同一 prompt 对比） | 1 | 906 ms | 30.21 tok/s | 3349 ms | 127 / 74 | 251 ms | 未重测（旧口径 phys_footprint 480.2 MB） | 2026-12-26 01:40:21 |
+| iPhone 15 Pro Max | iOS 27.2.1 | KV Cache q8_0 · n_ctx 4096 · temp 0.7 | 看看我这个月花了多少，生成支出图表 | 1 | 1183 ms | 29.89 tok/s | 5423 ms | 440 / 127 | 252 ms | 1750.7 MB | 2026-12-26 02:02:43 |
+| iPhone 15 Pro Max | iOS 27.2.1 | KV Cache f16 · n_ctx 2048 · temp 0.5 | 看看我这个月花了多少，生成支出图表 | 1 | 1586 ms | 30.60 tok/s | 5727 ms | 587 / 127 | 247 ms | 1778.3 MB | 2026-12-26 02:03:20 |
+| iPhone 15 Pro Max | iOS 27.2.1 | KV Cache f16 · n_ctx 2048 · temp 0.5 | 多轮记账「记一笔 午饭 35 元」（随上下文增长） | 9 | 583.67 ms（单次 316–1231 ms） | 28.07 tok/s | 2719.33 ms | 818 / 65 | 1410 ms | 未重测（旧口径 phys_footprint 均值 565.6 MB） | 2026-12-26 01:53:08 ~ 01:54:17 |
+| iPhone 15 Pro Max | iOS 27.2.1 | KV Cache f16 · n_ctx 2048 · temp 0.2 | 上下文压缩摘要请求（`kind=summarize`） | 2 | 2668 ms（2492 / 2844） | 27.57 tok/s | 4866 ms | 966 / 61.5 | 830.5 ms（251 / 1410） | 未重测（旧口径 phys_footprint 均值 516.7 MB） | 2026-12-26 01:44:10、01:55:10 |
 
-### 云端推理（M3 已接入，待真机实测采集）
+补充说明：
+- 同一 prompt「用三句话解释 KV Cache」两组参数的真实 tok/s 已落库并在看板「同一 Prompt 参数对比」中分组；第 2 组 prompt tokens 更高是因为请求时已带入了更多对话上下文（127 vs 38），属于真实请求差异，未人为对齐。
+- 内存口径复测使用同一 prompt「看看我这个月花了多少，生成支出图表」各发送 1 次：q8_0/4096 为 1750.7 MB、f16/2048 为 1778.3 MB；两组 prompt tokens 不同（440 vs 587）且 n_ctx 不同（4096 vs 2048），内存差异不能单独归因于 KV 量化，仅如实记录单次样本。
+- 该次验证中 9 次重复记账的 TTFT 随 prompt tokens 从 478 增长到 1243 而上升（316 → 541 ms），第 1 次 1231 ms 为冷启动/首次带较长 prompt 波动；全部为真机原始记录。
+- 端侧模型加载耗时 247–1410 ms 随加载场景差异（冷/热、重新加载），同样按看板真实值记录。
 
-| 设备型号 | 系统版本 | 模型 / 端点 | 采样次数 | 平均 TTFT | 平均生成速度 | 采集时间 |
-|---|---|---|---|---|---|---|
-| 待真机实测 | 待记录 | 待记录 | 待采集 | 待实测 | 待实测 | 待采集 |
+### 云端推理（真机实测，OpenAI 兼容端点：阿里云百炼 `qwen4-35b-a3b`）
+
+| 设备型号 | 系统版本 | 模型 / 端点 | 场景 / prompt | 采样次数 | TTFT | 生成速度 | 总耗时 | prompt / completion tokens | 采集时间 |
+|---|---|---|---|---|---|---|---|---|---|
+| iPhone 15 Pro Max | iOS 27.2.1 | qwen4-35b-a3b（百炼兼容模式） | 查看花销 | 1 | 2900 ms | 1518.62 tok/s | 3276 ms | 795 / 571 | 2026-12-26 01:45:23 |
+
+> 云端无模型加载耗时与进程内存指标；生成速度与 token 数来自服务端 `usage` 真实返回值。该记录发生于修复隐私会话粘性之前（隐私追问路由缺陷已修复，修复后端侧未加载时不再走云端）。
 
 参考行业实测基线（非本项目数据，仅作预期参考）：Qwen3-1.7B Q4_K_M（约 1.1GB）在 iPhone 14 Pro 级设备上模型加载约 3s、TTFT 约 200ms、生成 14–16 tok/s、内存约 1.8GB；Galaxy S23 级设备约 10–12 tok/s。
 
@@ -196,6 +225,8 @@ npx expo run:android  # 编译并安装 Android Debug（需 Android SDK）
 > M3 新增原生模块 `expo-secure-store`，M4 新增 `expo-network` 与 `expo-device`：从旧版本升级依赖后必须重新执行 `npx expo run:ios` / `npx expo run:android` 编译 dev client，仅重启 Metro 无法加载这些原生模块。
 >
 > M5 新增的 `react-native-markdown-display` 为纯 JS 依赖，执行 `npm install` 后重启 Metro 即可，无需重新编译原生工程。
+>
+> M6 新增本地原生模块 `modules/duomind-memory`（Expo 本地模块，自动链接）：升级后需在 `ios/` 执行 `pod install` 并重新执行 `npx expo run:ios`（Android 侧需重新执行 `npx expo run:android`）编译 dev client，仅重启 Metro 无法加载该原生模块。
 
 > llama.rn 安装阶段会下载官方预编译原生产物；若本机网络受限，需自行通过代理获取并校验 `node_modules/llama.rn/install/native-artifacts.json` 中的 SHA-256。
 
@@ -235,6 +266,21 @@ npm run lint       # ESLint 检查
 
 结构化请求在端侧走 llama.rn JSON Schema → GBNF 约束解码，在云端走 OpenAI 兼容 JSON mode；客户端统一经标签剥离、`JSON.parse`、Zod 校验后渲染。任一步失败会记录 `intent_parse_fail` 并按路由矩阵降级一次（隐私意图不降级云端），最终仍失败则展示原文 Markdown 与兜底提示。
 
+### 推理参数实验与基准看板
+
+- 在「设置」页「推理参数实验」区块可切换 KV Cache q8_0 开关、`n_ctx`（2048 / 4096 / 8192）与 temperature（0.2 / 0.5 / 0.7 / 1.0）。
+- KV Cache 与 `n_ctx` 在加载端侧模型时生效：修改后若模型已加载，点击「重新加载端侧模型应用参数」释放旧上下文并按新参数重新加载；temperature 对下一次对话请求立即生效。
+- 「基准」页会自动展示本机真实请求落库的数据：按端侧/云端分组统计真实 TTFT、有效 tok/s、总耗时、prompt/completion tokens，端侧另展示模型加载耗时、模型文件大小与进程内存（读取失败标注「未采集」）。
+- 同一 prompt 参数对比：用同一指令在不同参数下各发送一次，基准页「同一 Prompt 参数对比（端侧）」会按参数签名汇总显示各自真实 tok/s，便于比较参数前后变化。
+- 基准数据文件 `<documentDirectory>/benchmark/metrics.json` 最多保留 500 条记录与 200 条 `intent_parse_fail` 事件，重启后保留；可在基准页清空。
+
+### 上下文压缩
+
+- 每次发送前统计上下文 token 数：端侧模型已加载时使用 llama.rn 本地分词器真实计数，未加载时使用 CJK 1 字≈1 token、ASCII 4 字符≈1 token 的保守估算；达到当前生效 `n_ctx` 的 70% 且存在可压缩旧消息时自动生成摘要。
+- 压缩保留最近 4 条消息，更早消息（含已有摘要合并）交给当前模型压缩，提示词要求保留金额、数量、日期、时间、地点、人名、待办、物品与结论等关键实体；界面仍保留原始消息，请求历史改为「摘要 + 最近消息」。
+- 隐私会话粘性与保护：当前输入命中隐私记录（含「花销」「花费」「消费」等财务词），或会话历史中出现过隐私记录时，主对话与摘要请求均强制端侧、绝不降级云端，手动云端模式也不得发送隐私内容；端侧模型未加载时会给出「该指令属于隐私记录，强制使用端侧模型」的可读错误，不会改走云端。非隐私历史且端侧不可用时，摘要失败仍按回退逻辑仅携带最近消息继续回答并提示。
+- 对话页状态区展示上下文 token 用量与阈值（标注分词器计数或估算）以及压缩中状态，可展开/收起摘要文本；摘要请求在基准页以独立「摘要」记录统计，不混入对话引擎分组。
+
 ### 首次体验流程
 
 1. 打开「模型」页，选择模型并点击「下载模型」，等待进度完成与 SHA-256 校验通过。
@@ -247,16 +293,23 @@ npm run lint       # ESLint 检查
 8. 下载完成后开启飞行模式，可验证端侧离线多轮对话（徽标显示「端侧 · 离线 · 端侧可用」）。
 9. 顶部或设置页可手动切换「自动 / 端侧 / 云端」，手动模式徽标显示「手动指定」。
 10. M5 验收：使用空态快捷示例或按上表分别输入 6 类指令，观察确认卡片、支出图表、天气卡片、行程卡片、列表卡片与 Markdown 渲染；结构化流式阶段显示「正在生成结构化卡片…」占位；`intent_parse_fail` 仅在解析失败时输出警告日志（`[duomind] intent_parse_fail ...`）并展示原文兜底。
+11. M6 参数对比验收：在「设置」页保持默认（KV q8_0、`n_ctx=4096`、temperature 0.7），到「对话」页发送固定指令「用三句话解释 KV Cache」，打开「基准」页查看端侧分组的真实 TTFT、tok/s、总耗时、token 数、模型加载耗时、模型文件大小与进程内存。
+12. 回到「设置」页切换 KV Cache 为 f16、`n_ctx=2048`、temperature 0.5，点击「重新加载端侧模型应用参数」等待加载完成，再到「对话」页发送同一指令「用三句话解释 KV Cache」，在「基准」页「同一 Prompt 参数对比（端侧）」中应看到该 prompt 下两组参数的真实 tok/s 对比。
+13. M6 压缩验收：设置 `n_ctx=2048`（70% 阈值约 1433 tokens），进行多轮对话并加入金额、日期等关键信息，观察对话页上下文用量达到阈值后出现「正在压缩早期上下文…」与压缩完成提示；点击「查看摘要」确认摘要保留金额/日期等关键实体，继续追问金额或日期验证不丢失。
+14. 隐私压缩验收：让历史包含「记一笔午饭 35 元」等隐私记录并触发压缩；随后卸载端侧模型，再问「总花销多少」等追问，应因隐私会话粘性被判定为隐私记录并强制端侧，界面提示需加载端侧模型，**不得**走云端、云端不应收到摘要或历史内容；若端侧模型已加载，则继续在端侧回答并保留花销卡片。
+15. 持久化验收：杀掉 App 进程后重启，打开「基准」页确认历史记录与 `intent_parse_fail` 仍在；点击「清空基准数据」确认后回到空态。
 
 ## 已知限制
 
-- 会话持久化（F10）、Benchmark 看板（F7）尚未实现；`intent_parse_fail` 目前仅记录在内存事件队列并输出警告日志，M6 接入落库与看板。
+- 会话持久化（F10）与首次启动演示引导页（F11）尚未实现；当前仅基准数据与推理/云端配置持久化。
 - 生成式 UI 的结构化触发依赖规则规划 `planUiRequest`（记账/提醒、支出统计、天气、行程、对比推荐），未命中规则的请求按普通 Markdown 返回；小模型在复杂 Schema 下仍可能输出不合法内容，此时会走云端降级或原文兜底。
-- 隐私意图（`private_record`）端侧不可用、执行失败或 Schema 校验失败时不会降级云端，仅展示原文兜底。
+- 隐私意图（`private_record`）端侧不可用、执行失败或 Schema 校验失败时不会降级云端，仅展示原文兜底；会话历史出现过隐私记录后，后续追问会延续隐私分级，主对话与摘要均强制端侧且手动云端模式也不发送隐私历史；端侧未加载时直接给出需加载端侧模型的错误，不做云端回退。
 - 低内存设备判定阈值为设备总内存 ≤ 4 GiB；`expo-device` 无法读取总内存时保守按 `ok` 处理。
 - 首 token 超时阈值为端侧普通请求 15s、端侧结构化请求 60s（system prompt 含 UI 协议与 Schema，prefill 较慢）、云端 30s。
 - 云端 token 数与生成速度仅在服务端返回 `usage` 时展示，否则显示为 0；云端结构化请求使用 `response_format: { type: 'json_object' }` + 系统提示词 Schema 约束，不保证所有兼容端点都支持 JSON mode（不支持时会返回可读错误并按路由降级）。
-- 上下文压缩（F8）与推理参数实验（F9）在 M6 实现；当前多轮请求直接携带完整历史（含历史结构化 JSON 原文）。
+- 推理参数：`n_ctx` 仅支持 2048 / 4096 / 8192，temperature 仅支持 0.2 / 0.5 / 0.7 / 1.0 预设；KV Cache 与 `n_ctx` 修改后必须重新加载端侧模型才能生效；temperature 下一次请求生效。
+- 上下文压缩：未加载端侧模型时 token 计数为启发式估算（非真实分词）；摘要请求不递归触发压缩；压缩返回空摘要或失败时回退为仅携带最近 4 条消息继续回答；会话界面仍展示原始消息，摘要仅存储在当前进程内（随清空会话重置）。
+- 进程内存为进程级常驻内存（iOS `resident_size` / Android `VmRSS`），包含模型 mmap 文件常驻页与 App 本体占用，不是单独模型内存；读取失败看板标注「未采集」；Android 原生模块代码已实现但本机无 Android SDK，尚未完成 Android 真机/编译验证。
 - 后台自动释放模型仅在模型已加载驻留时触发；下载/加载中间态切后台不会硬打断。
 - iOS 模拟器不支持 llama.rn 的 Metal 后端，不能作为端侧推理性能与 GPU 能力验收环境。
 

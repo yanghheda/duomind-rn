@@ -151,6 +151,11 @@ export default function ChatScreen() {
   const input = useChatStore((state) => state.input);
   const isGenerating = useChatStore((state) => state.isGenerating);
   const error = useChatStore((state) => state.error);
+  const contextSummary = useChatStore((state) => state.contextSummary);
+  const compressedMessageCount = useChatStore((state) => state.compressedMessageCount);
+  const compressionNotice = useChatStore((state) => state.compressionNotice);
+  const compressing = useChatStore((state) => state.compressing);
+  const contextUsage = useChatStore((state) => state.contextUsage);
   const setInput = useChatStore((state) => state.setInput);
   const sendMessage = useChatStore((state) => state.sendMessage);
   const stop = useChatStore((state) => state.stop);
@@ -167,6 +172,7 @@ export default function ChatScreen() {
   const rootRef = useRef<ViewInstance>(null);
   // 顶部导航 Header 高度未知，用根视图在窗口中的 Y 偏移作为键盘避让补偿，避免输入框被键盘遮挡。
   const [keyboardOffset, setKeyboardOffset] = useState(0);
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
 
   const isLocalReady = loadedModelId !== null && modelPhase === 'loaded';
   const isCloudReady =
@@ -189,6 +195,11 @@ export default function ChatScreen() {
   }
   if (isGenerating) {
     statusText = `${statusText} · 正在生成…`;
+  }
+  if (compressing) {
+    statusText = `${statusText} · 正在压缩早期上下文…`;
+  } else if (contextUsage) {
+    statusText = `${statusText} · 上下文 ${contextUsage.tokens}/${contextUsage.threshold} tokens（n_ctx ${contextUsage.nCtx}，${contextUsage.exact ? '分词器计数' : '估算'}）`;
   }
   const linkTarget: '模型' | '设置' = isAuto
     ? isLocalReady
@@ -254,6 +265,29 @@ export default function ChatScreen() {
               </Pressable>
             </View>
           </View>
+
+          {contextSummary ? (
+            <View style={styles.compressionBox}>
+              <Pressable
+                onPress={() => setSummaryExpanded((expanded) => !expanded)}
+                hitSlop={6}
+                style={styles.compressionHeader}
+              >
+                <Text style={styles.compressionTitle}>
+                  {compressionNotice ??
+                    `已自动压缩早前 ${compressedMessageCount} 条消息为摘要（保留金额、日期等关键实体）。`}
+                </Text>
+                <Text style={styles.compressionToggle}>
+                  {summaryExpanded ? '收起摘要' : '查看摘要'}
+                </Text>
+              </Pressable>
+              {summaryExpanded ? (
+                <Text selectable style={styles.compressionSummary}>
+                  {contextSummary}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
 
           <ScrollView
             ref={scrollRef}
@@ -401,6 +435,20 @@ const styles = StyleSheet.create({
   dotIdle: { backgroundColor: '#98A2B3' },
   statusText: { flex: 1, fontSize: 13, color: '#475467' },
   linkText: { fontSize: 13, color: '#175CD3', fontWeight: '600' },
+  compressionBox: {
+    marginHorizontal: 16,
+    marginTop: 10,
+    backgroundColor: '#FFFAEB',
+    borderWidth: 1,
+    borderColor: '#FEDF89',
+    borderRadius: 10,
+    padding: 10,
+    gap: 6,
+  },
+  compressionHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  compressionTitle: { flex: 1, fontSize: 12, lineHeight: 18, color: '#B54708' },
+  compressionToggle: { fontSize: 12, fontWeight: '600', color: '#175CD3' },
+  compressionSummary: { fontSize: 12, lineHeight: 18, color: '#475467' },
   list: { flex: 1 },
   messagesContent: { padding: 16, gap: 12, paddingBottom: 24 },
   emptyContent: { flexGrow: 1, justifyContent: 'center' },

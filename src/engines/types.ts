@@ -59,6 +59,13 @@ export interface CloudConfig {
   model: string;
 }
 
+/** 推理参数实验配置：KV Cache 量化与 n_ctx 在加载端侧模型时生效，temperature 对下一次请求生效。 */
+export interface InferenceSettings {
+  kvCacheQuantized: boolean;
+  nCtx: number;
+  temperature: number;
+}
+
 export interface RouteContext {
   network: 'wifi' | 'cellular' | 'none';
   localReady: boolean;
@@ -96,6 +103,8 @@ export interface RouteChatRequest {
   messages: ChatMessage[];
   /** 用户最新一条输入，用于规则意图分类。 */
   userText: string;
+  /** 可选：覆盖意图分级（如多轮隐私会话延续、隐私摘要请求），优先级高于 userText 规则分类。 */
+  intentOverride?: RouteContext['intent'];
   userOverride: RouteContext['userOverride'];
   options: ChatOptions;
   onAttemptStart: (event: RouteAttemptEvent) => void;

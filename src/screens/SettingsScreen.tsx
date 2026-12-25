@@ -3,7 +3,7 @@
  * API Key 只存系统安全存储（Keychain/Keystore），页面与代码中不记录明文日志。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -11,6 +11,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -19,9 +20,15 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ErrorBanner, NoticeBanner } from '../components/ScreenState';
 import type { CloudConfig } from '../engines/types';
+import {
+  N_CTX_OPTIONS,
+  TEMPERATURE_OPTIONS,
+} from '../services/inferenceSettingsStorage';
 import { BAILIAN_ENDPOINT, DEFAULT_CLOUD_MODEL } from '../services/settingsStorage';
 import { useChatStore } from '../store/useChatStore';
+import { useModelStore } from '../store/useModelStore';
 import { useSettingsStore, type EngineMode } from '../store/useSettingsStore';
+import { formatDuration } from '../utils/format';
 
 const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
 const DEEPSEEK_MODEL = 'deepseek-chat';
@@ -59,17 +66,54 @@ function SettingsForm({ initialConfig }: { initialConfig: CloudConfig }) {
   const clearApiKey = useSettingsStore((state) => state.clearApiKey);
   const setEngineMode = useSettingsStore((state) => state.setEngineMode);
   const clearFeedback = useSettingsStore((state) => state.clearFeedback);
+  const inference = useSettingsStore((state) => state.inference);
+  const updatingInference = useSettingsStore((state) => state.updatingInference);
+  const updateInferenceSettings = useSettingsStore((state) => state.updateInferenceSettings);
   const isGenerating = useChatStore((state) => state.isGenerating);
+  const modelPhase = useModelStore((state) => state.phase);
+  const loadedMeta = useModelStore((state) => state.loadedMeta);
+  const reloadLoadedModel = useModelStore((state) => state.reloadLoadedModel);
 
   const [endpoint, setEndpoint] = useState(initialConfig.endpoint);
   const [model, setModel] = useState(initialConfig.model);
   const [apiKey, setApiKey] = useState(initialConfig.apiKey);
   const [keyVisible, setKeyVisible] = useState(false);
+  const [reloadFeedback, setReloadFeedback] = useState<string | null>(null);
+  const mountedRef = useRef(true);
   const [savedReady, setSavedReady] = useState(
     initialConfig.endpoint.trim().length > 0 &&
-      initialConfig.model.trim().length > 0 &&
-      initialConfig.apiKey.trim().length > 0,
+    initialConfig.model.trim().length > 0 &&
+    initialConfig.apiKey.trim().length > 0,
   );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const applyingModelParams = modelPhase === 'loading' || modelPhase === 'releasing';
+  const inferenceControlsDisabled = isGenerating || updatingInference;
+
+  const handleReloadModel = async () => {
+    if (isGenerating || applyingModelParams) {
+      return;
+    }
+    setReloadFeedback('正在重新加载端侧模型并应用当前参数…');
+    await reloadLoadedModel();
+    if (!mountedRef.current) {
+      return;
+    }
+    const modelState = useModelStore.getState();
+    if (modelState.error) {
+      setReloadFeedback(`重新加载失败：${modelState.error}`);
+    } else if (modelState.phase === 'loaded') {
+      setReloadFeedback('端侧模型已按当前 KV Cache / n_ctx 参数重新加载。');
+    } else {
+      setReloadFeedback('未完成重新加载，请到模型页查看模型状态。');
+    }
+  };
 
   const handlePreset = (preset: Preset) => {
     setEndpoint(preset.endpoint);
@@ -129,6 +173,100 @@ function SettingsForm({ initialConfig }: { initialConfig: CloudConfig }) {
         <Text style={styles.metaText}>
           {isGenerating ? '正在生成中，暂不能切换引擎。' : ENGINE_MODE_HINT[engineMode]}
         </Text>
+      </View>
+
+      <View style={styles.section}>
+        <Text style={styles.sectionTitle}>推理参数实验</Text>
+        <View style={styles.switchRow}>
+          <View style={styles.switchLabelBox}>
+            <Text style={styles.label}>KV Cache q8_0 量化</Text>
+            <Text style={styles.metaText}>开启后 KV Cache 使用 q8_0（省内存），关闭使用 f16。</Text>
+          </View>
+          <Switch
+            value={inference.kvCacheQuantized}
+            disabled={inferenceControlsDisabled}
+            onValueChange={(value) => {
+              void updateInferenceSettings({ kvCacheQuantized: value });
+            }}
+          />
+        </View>
+
+        <Text style={styles.label}>上下文窗口 n_ctx</Text>
+        <View style={styles.segmentRow}>
+          {N_CTX_OPTIONS.map((option) => {
+            const isActive = inference.nCtx === option;
+            return (
+              <Pressable
+                key={option}
+                disabled={inferenceControlsDisabled}
+                onPress={() => {
+                  void updateInferenceSettings({ nCtx: option });
+                }}
+                style={[
+                  styles.segment,
+                  isActive && styles.segmentActive,
+                  inferenceControlsDisabled && styles.segmentDisabled,
+                ]}
+              >
+                <Text style={[styles.segmentText, isActive && styles.segmentTextActive]}>
+                  {option}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <Text style={styles.label}>温度 temperature</Text>
+        <View style={styles.segmentRow}>
+          {TEMPERATURE_OPTIONS.map((option) => {
+            const isActive = inference.temperature === option;
+            return (
+              <Pressable
+                key={option}
+                disabled={inferenceControlsDisabled}
+                onPress={() => {
+                  void updateInferenceSettings({ temperature: option });
+                }}
+                style={[
+                  styles.segment,
+                  isActive && styles.segmentActive,
+                  inferenceControlsDisabled && styles.segmentDisabled,
+                ]}
+              >
+                <Text style={[styles.segmentText, isActive && styles.segmentTextActive]}>
+                  {option.toFixed(1)}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <Text style={styles.metaText}>
+          KV Cache q8_0 与 n_ctx 在加载端侧模型时生效，修改后需重新加载模型；temperature
+          对下一次对话请求生效。
+        </Text>
+        {loadedMeta ? (
+          <Text style={styles.metaText}>
+            当前已加载：KV {loadedMeta.kvCacheQuantized ? 'q8_0' : 'f16'} · n_ctx{' '}
+            {loadedMeta.nCtx} · 上次加载耗时 {formatDuration(loadedMeta.loadDurationMs)}
+          </Text>
+        ) : null}
+        {modelPhase === 'loaded' ? (
+          <Pressable
+            disabled={isGenerating || applyingModelParams || updatingInference}
+            onPress={() => void handleReloadModel()}
+            style={[
+              styles.applyButton,
+              (isGenerating || applyingModelParams || updatingInference) &&
+                styles.buttonDisabled,
+            ]}
+          >
+            <Text style={styles.applyButtonText}>
+              {applyingModelParams ? '正在重新加载模型…' : '重新加载端侧模型应用参数'}
+            </Text>
+          </Pressable>
+        ) : null}
+        {reloadFeedback ? <Text style={styles.noticeText}>{reloadFeedback}</Text> : null}
       </View>
 
       <View style={styles.section}>
@@ -219,8 +357,9 @@ function SettingsForm({ initialConfig }: { initialConfig: CloudConfig }) {
 
       <Text style={styles.footnote}>
         请求使用 OpenAI 兼容协议（stream: true，带 stream_options.include_usage），逐段流式解析
-        SSE；只有服务端返回 usage 时才展示真实 token 数与速度。路由决策、引擎徽标与双向降级已接入，
-        生成式 UI 在 M5 接入，Benchmark 落库在 M6 接入。
+        SSE；只有服务端返回 usage 时才展示真实 token 数与速度。路由决策、引擎徽标、双向降级、
+        生成式 UI、Benchmark 落库与上下文压缩已接入；本页「推理参数实验」用于切换 KV Cache
+        q8_0、n_ctx 与 temperature，并在基准页对比同一 prompt 的真实 tok/s。
       </Text>
     </>
   );
@@ -300,6 +439,18 @@ const styles = StyleSheet.create({
   dotReady: { backgroundColor: '#12B76A' },
   dotIdle: { backgroundColor: '#98A2B3' },
   statusText: { flex: 1, fontSize: 13, color: '#475467' },
+  switchRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  switchLabelBox: { flex: 1, gap: 2 },
+  applyButton: {
+    borderWidth: 1,
+    borderColor: '#175CD3',
+    backgroundColor: '#EFF8FF',
+    borderRadius: 10,
+    paddingVertical: 11,
+    alignItems: 'center',
+  },
+  applyButtonText: { fontSize: 14, fontWeight: '600', color: '#175CD3' },
+  noticeText: { fontSize: 12, lineHeight: 18, color: '#175CD3' },
   label: { fontSize: 13, fontWeight: '600', color: '#344054' },
   input: {
     borderWidth: 1,

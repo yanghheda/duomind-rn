@@ -8,7 +8,7 @@ import type { RouteContext } from '../engines/types';
 export type RouteIntent = RouteContext['intent'];
 
 const PRIVATE_RECORD_PATTERNS: readonly RegExp[] = [
-  /记一笔|记账|记下|花了|支出|收入|开销|账单|预算/,
+  /记一笔|记账|记下|花了|花费|花销|花多少|支出|收入|开销|消费|账单|预算/,
   /日记|写段.*日记|记录.*今天/,
   /提醒我|提醒|待办|备忘|日程/,
   /密码|隐私|私密/,

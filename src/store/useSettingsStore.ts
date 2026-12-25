@@ -7,7 +7,13 @@
 import { create } from 'zustand';
 
 import { setCloudConfig } from '../engines/CloudEngine';
-import type { CloudConfig } from '../engines/types';
+import type { CloudConfig, InferenceSettings } from '../engines/types';
+import {
+  DEFAULT_INFERENCE_SETTINGS,
+  isInferenceSettings,
+  loadStoredInferenceSettings,
+  persistInferenceSettings,
+} from '../services/inferenceSettingsStorage';
 import {
   DEFAULT_CLOUD_SETTINGS,
   deleteStoredApiKey,
@@ -29,9 +35,11 @@ interface CloudConfigDraft {
 interface SettingsState {
   cloudConfig: CloudConfig;
   engineMode: EngineMode;
+  inference: InferenceSettings;
   hydrated: boolean;
   loading: boolean;
   saving: boolean;
+  updatingInference: boolean;
   error: string | null;
   notice: string | null;
 
@@ -39,6 +47,7 @@ interface SettingsState {
   saveCloudConfig: (draft: CloudConfigDraft) => Promise<boolean>;
   clearApiKey: () => Promise<void>;
   setEngineMode: (mode: EngineMode) => Promise<void>;
+  updateInferenceSettings: (patch: Partial<InferenceSettings>) => Promise<void>;
   clearFeedback: () => void;
 }
 
@@ -78,9 +87,11 @@ let loadPromise: Promise<void> | null = null;
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   cloudConfig: { ...INITIAL_CLOUD_CONFIG },
   engineMode: DEFAULT_CLOUD_SETTINGS.engineMode,
+  inference: { ...DEFAULT_INFERENCE_SETTINGS },
   hydrated: false,
   loading: false,
   saving: false,
+  updatingInference: false,
   error: null,
   notice: null,
 
@@ -91,22 +102,32 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     set({ loading: true });
     const task = (async () => {
       try {
-        const loaded = await loadStoredCloudSettings();
-        setCloudConfig(loaded.cloudConfig);
+        let errorMessage: string | null = null;
+        let cloudConfig: CloudConfig = { ...INITIAL_CLOUD_CONFIG };
+        let engineMode: EngineMode = DEFAULT_CLOUD_SETTINGS.engineMode;
+        let inference: InferenceSettings = { ...DEFAULT_INFERENCE_SETTINGS };
+
+        try {
+          const loaded = await loadStoredCloudSettings();
+          cloudConfig = loaded.cloudConfig;
+          engineMode = loaded.engineMode;
+        } catch (error) {
+          // 读取失败时回落到默认配置（无 Key），不影响推理参数加载。
+          errorMessage = getErrorMessage(error);
+        }
+        try {
+          inference = await loadStoredInferenceSettings();
+        } catch (error) {
+          errorMessage = errorMessage ?? getErrorMessage(error);
+        }
+
+        setCloudConfig(cloudConfig);
         set({
-          cloudConfig: loaded.cloudConfig,
-          engineMode: loaded.engineMode,
+          cloudConfig,
+          engineMode,
+          inference,
           hydrated: true,
-          error: null,
-        });
-      } catch (error) {
-        // 读取失败时回落到默认配置（无 Key），保证页面可用且给出可读提示。
-        const fallback: CloudConfig = { ...INITIAL_CLOUD_CONFIG };
-        setCloudConfig(fallback);
-        set({
-          cloudConfig: fallback,
-          hydrated: true,
-          error: getErrorMessage(error),
+          error: errorMessage,
         });
       } finally {
         loadPromise = null;
@@ -188,6 +209,37 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       });
     } catch (error) {
       set({ engineMode: previous, error: getErrorMessage(error) });
+    }
+  },
+
+  updateInferenceSettings: async (patch) => {
+    if (get().updatingInference) {
+      return;
+    }
+    const previous = get().inference;
+    const next: InferenceSettings = {
+      kvCacheQuantized: patch.kvCacheQuantized ?? previous.kvCacheQuantized,
+      nCtx: patch.nCtx ?? previous.nCtx,
+      temperature: patch.temperature ?? previous.temperature,
+    };
+    if (!isInferenceSettings(next)) {
+      set({ error: '推理参数取值无效，请使用设置页提供的选项。' });
+      return;
+    }
+    if (
+      next.kvCacheQuantized === previous.kvCacheQuantized &&
+      next.nCtx === previous.nCtx &&
+      next.temperature === previous.temperature
+    ) {
+      return;
+    }
+    set({ inference: next, updatingInference: true, error: null });
+    try {
+      await persistInferenceSettings(next);
+    } catch (error) {
+      set({ inference: previous, error: getErrorMessage(error) });
+    } finally {
+      set({ updatingInference: false });
     }
   },
 

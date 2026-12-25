@@ -157,21 +157,32 @@ interface RawAttemptResult {
 }
 
 export async function routeChat(request: RouteChatRequest): Promise<RouteChatResult> {
-  const { messages, userText, userOverride, options, onAttemptStart, onChunk, validateResult } =
-    request;
+  const {
+    messages,
+    userText,
+    intentOverride,
+    userOverride,
+    options,
+    onAttemptStart,
+    onChunk,
+    validateResult,
+  } = request;
   if (options.signal?.aborted) {
     throw new AppError('canceled', '生成已取消。');
   }
 
-  const intent = classifyIntent(userText);
+  const intent = intentOverride ?? classifyIntent(userText);
   const network = await resolveNetworkStatus();
   const localReady = await localEngine.isReady();
   const cloudReady = isCloudConfigured();
+  // 隐私记录强制端侧：即使用户手动选择云端，也不得把隐私请求与历史发往云端。
+  const effectiveUserOverride =
+    intent === 'private_record' && userOverride === 'cloud' ? 'auto' : userOverride;
   const context: RouteContext = {
     network,
     localReady,
     memoryLevel: getMemoryLevel(),
-    userOverride,
+    userOverride: effectiveUserOverride,
     intent,
   };
 

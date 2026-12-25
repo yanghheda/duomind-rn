@@ -23,6 +23,7 @@ import {
   findModelById,
   type ModelDefinition,
 } from '../model/modelCatalog';
+import { useSettingsStore } from './useSettingsStore';
 import { getErrorMessage, isCanceledError } from '../utils/errors';
 
 export type ModelPhase =
@@ -36,6 +37,14 @@ export type ModelPhase =
   | 'loaded'
   | 'releasing';
 
+/** 当前驻留端侧上下文的真实生效参数与加载指标。 */
+export interface LoadedModelMeta {
+  nCtx: number;
+  kvCacheQuantized: boolean;
+  loadDurationMs: number;
+  modelFileSizeBytes?: number;
+}
+
 interface ModelState {
   selectedModelId: string;
   downloadUrl: string;
@@ -43,6 +52,7 @@ interface ModelState {
   progress: DownloadProgress;
   downloadedModelIds: string[];
   loadedModelId: string | null;
+  loadedMeta: LoadedModelMeta | null;
   /** 因切后台被自动释放、回前台需要自动恢复的模型 id；手动释放后清空。 */
   autoRestoreModelId: string | null;
   error: string | null;
@@ -60,6 +70,7 @@ interface ModelState {
   loadSelectedModel: () => Promise<void>;
   cancelLoad: () => Promise<void>;
   unloadModel: () => Promise<void>;
+  reloadLoadedModel: () => Promise<void>;
   releaseForBackground: () => Promise<void>;
   restoreAfterForeground: () => Promise<void>;
   clearError: () => void;
@@ -100,6 +111,7 @@ async function loadModelById(
   source: 'manual' | 'restore',
 ): Promise<void> {
   const controller = new AbortController();
+  const inference = useSettingsStore.getState().inference;
   set({
     phase: 'loading',
     error: null,
@@ -107,13 +119,24 @@ async function loadModelById(
     loadController: controller,
   });
   try {
-    const loaded = await loadModel(model, controller.signal);
+    const loaded = await loadModel(model, controller.signal, {
+      nCtx: inference.nCtx,
+      kvCacheQuantized: inference.kvCacheQuantized,
+    });
     if (get().loadController !== controller) {
       return;
     }
     set({
       phase: 'loaded',
       loadedModelId: loaded.definition.id,
+      loadedMeta: {
+        nCtx: loaded.nCtx,
+        kvCacheQuantized: loaded.kvCacheQuantized,
+        loadDurationMs: loaded.loadDurationMs,
+        ...(loaded.modelFileSizeBytes !== undefined
+          ? { modelFileSizeBytes: loaded.modelFileSizeBytes }
+          : {}),
+      },
       autoRestoreModelId: null,
       notice:
         source === 'restore'
@@ -130,6 +153,7 @@ async function loadModelById(
       set({
         phase: modelStillDownloaded ? 'downloaded' : 'idle',
         loadedModelId: null,
+        loadedMeta: null,
         error: canceled ? null : getErrorMessage(error),
         notice: canceled
           ? '已取消自动恢复加载，可到模型页手动加载。'
@@ -139,6 +163,8 @@ async function loadModelById(
     }
     set({
       phase: modelStillDownloaded ? 'downloaded' : 'idle',
+      loadedModelId: null,
+      loadedMeta: null,
       error: getErrorMessage(error),
       ...(isCanceledError(error) ? { notice: '加载已取消。' } : {}),
     });
@@ -156,6 +182,7 @@ export const useModelStore = create<ModelState>((set, get) => ({
   progress: EMPTY_PROGRESS,
   downloadedModelIds: [],
   loadedModelId: null,
+  loadedMeta: null,
   autoRestoreModelId: null,
   error: null,
   notice: null,
@@ -395,6 +422,7 @@ export const useModelStore = create<ModelState>((set, get) => ({
       set({
         phase: 'downloaded',
         loadedModelId: null,
+        loadedMeta: null,
         autoRestoreModelId: null,
         notice: '模型上下文已释放，原生内存回收由 llama.rn 执行。',
       });
@@ -404,8 +432,41 @@ export const useModelStore = create<ModelState>((set, get) => ({
         error: getErrorMessage(error),
         phase: stillLoaded ? 'loaded' : 'downloaded',
         loadedModelId: stillLoaded ? get().loadedModelId : null,
+        loadedMeta: stillLoaded ? get().loadedMeta : null,
       });
     }
+  },
+
+  reloadLoadedModel: async () => {
+    const state = get();
+    if (
+      state.phase !== 'loaded' ||
+      state.loadedModelId === null ||
+      state.loadController !== null
+    ) {
+      return;
+    }
+    const resident = getLoadedModel();
+    const model = resident?.definition ?? findModelById(state.loadedModelId);
+    if (!model) {
+      set({ error: '未找到当前已加载的模型，请到模型页重新加载。' });
+      return;
+    }
+    set({ phase: 'releasing', autoRestoreModelId: null, error: null, notice: null });
+    try {
+      await releaseModel();
+    } catch (error) {
+      const stillResident = getLoadedModel();
+      set({
+        phase: stillResident ? 'loaded' : 'downloaded',
+        loadedModelId: stillResident ? (get().loadedModelId ?? model.id) : null,
+        loadedMeta: stillResident ? get().loadedMeta : null,
+        error: getErrorMessage(error),
+      });
+      return;
+    }
+    set({ phase: 'downloaded', loadedModelId: null, loadedMeta: null });
+    await loadModelById(set, get, model, 'manual');
   },
 
   releaseForBackground: async () => {
@@ -436,6 +497,7 @@ export const useModelStore = create<ModelState>((set, get) => ({
       set({
         phase: 'downloaded',
         loadedModelId: null,
+        loadedMeta: null,
         notice: 'App 进入后台，端侧模型已自动释放；回到前台后将自动重新加载。',
       });
     } catch (error) {
@@ -452,6 +514,7 @@ export const useModelStore = create<ModelState>((set, get) => ({
         set({
           phase: 'downloaded',
           loadedModelId: null,
+          loadedMeta: null,
           error: getErrorMessage(error),
         });
       }

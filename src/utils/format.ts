@@ -31,3 +31,22 @@ export function formatTokensPerSecond(value: number): string {
   }
   return `${value.toFixed(2)} tok/s`;
 }
+
+export function formatTimestamp(timestamp: number): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) {
+    return '—';
+  }
+  const date = new Date(timestamp);
+  const pad = (value: number) => value.toString().padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+export function formatMegabytes(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) {
+    return '—';
+  }
+  return `${value.toFixed(1)} MB`;
+}
+

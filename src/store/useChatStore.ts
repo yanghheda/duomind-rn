@@ -1,11 +1,29 @@
 /**
  * 多轮对话状态：消息列表、流式增量追加、停止生成、清空会话与错误落地。
  * M4 起对话层统一经 InferenceRouter 路由执行，由路由层完成就绪判定、决策与一次性降级；
- * M5 起按 UI 请求计划注入系统提示词、结构化 Schema 与解析校验，并保存生成式 UI 展示状态。
+ * M5 起按 UI 请求计划注入系统提示词、结构化 Schema 与解析校验，并保存生成式 UI 展示状态；
+ * M6 起发送前统计上下文 token，达到 n_ctx 70% 自动摘要压缩（保留关键实体、隐私不降级云端），
+ * 每次真实完成的对话/摘要请求自动落库基准指标。
  */
 
 import { create } from 'zustand';
 
+import { recordBenchmark } from '../benchmark/metrics';
+import {
+  KEEP_RECENT_MESSAGES,
+  SUMMARY_MAX_TOKENS,
+  SUMMARY_PRIVATE_USER_TEXT,
+  SUMMARY_PROMPT_LABEL,
+  SUMMARY_TEMPERATURE,
+  SUMMARY_USER_TEXT,
+  buildRequestHistory,
+  buildSummaryRequestMessages,
+  computeCompressionThreshold,
+  estimateChatTokens,
+  historyContainsPrivateIntent,
+  planContextCompression,
+  type HistoryMessage,
+} from '../context/contextCompressor';
 import type {
   ChatMessage,
   EngineId,
@@ -22,6 +40,8 @@ import {
   parseIntentOutput,
   type UIIntent,
 } from '../generative-ui/protocol';
+import { countTextTokens, getLoadedModel } from '../model/ModelManager';
+import { classifyIntent } from '../router/intentClassifier';
 import { abortActiveRoute, routeChat } from '../router/InferenceRouter';
 import { useSettingsStore } from './useSettingsStore';
 import { getErrorMessage, isCanceledError } from '../utils/errors';
@@ -48,10 +68,17 @@ export interface ChatMessageRecord {
   expectsStructured?: boolean;
 }
 
+export interface ContextUsage {
+  tokens: number;
+  threshold: number;
+  nCtx: number;
+  /** true 表示来自端侧本地分词器计数，false 表示启发式估算。 */
+  exact: boolean;
+}
+
 const MAX_TOKENS = 512;
 // 结构化卡片包含嵌套数组与中文字段，768 token 易在列表卡片中被截断成非法 JSON。
 const STRUCTURED_MAX_TOKENS = 2048;
-const TEMPERATURE = 0.7;
 
 interface ChatState {
   messages: ChatMessageRecord[];
@@ -60,6 +87,13 @@ interface ChatState {
   error: string | null;
   controller: AbortController | null;
   runId: number;
+  /** 自动压缩生成的早期对话摘要；为空表示尚未压缩。 */
+  contextSummary: string | null;
+  /** 已由摘要覆盖的历史消息数量（state.messages 前 N 条不再直接发送）。 */
+  compressedMessageCount: number;
+  compressionNotice: string | null;
+  compressing: boolean;
+  contextUsage: ContextUsage | null;
 
   setInput: (text: string) => void;
   sendMessage: (text?: string) => Promise<void>;
@@ -76,24 +110,22 @@ function createMessageId(prefix: ChatMessageRole): string {
   return `${prefix}-${Date.now()}-${nextMessageSeq}`;
 }
 
-/** 请求历史只携带正文非空的历史消息，避免空内容或异常占位污染上下文。 */
-function buildHistory(
-  messages: ChatMessageRecord[],
-  pendingUserContent: string,
-  systemPrompt: string,
-): ChatMessage[] {
-  const history: ChatMessage[] = [{ role: 'system', content: systemPrompt }];
-  for (const message of messages) {
-    if (message.role !== 'user' && message.role !== 'assistant') {
-      continue;
-    }
-    if (message.content.trim().length === 0) {
-      continue;
-    }
-    history.push({ role: message.role, content: message.content });
+function toHistoryMessages(messages: readonly ChatMessageRecord[]): HistoryMessage[] {
+  return messages.map((message) => ({
+    role: message.role === 'user' ? 'user' : 'assistant',
+    content: message.content,
+  }));
+}
+
+async function measureHistoryTokens(
+  history: readonly ChatMessage[],
+): Promise<{ tokens: number; exact: boolean }> {
+  const joined = history.map((message) => `${message.role}: ${message.content}`).join('\n');
+  const exact = await countTextTokens(joined);
+  if (exact !== null) {
+    return { tokens: exact, exact: true };
   }
-  history.push({ role: 'user', content: pendingUserContent });
-  return history;
+  return { tokens: estimateChatTokens(history), exact: false };
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -103,6 +135,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
   error: null,
   controller: null,
   runId: 0,
+  contextSummary: null,
+  compressedMessageCount: 0,
+  compressionNotice: null,
+  compressing: false,
+  contextUsage: null,
 
   setInput: (text) => set({ input: text }),
 
@@ -118,6 +155,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     const runId = ++nextRunId;
     const controller = new AbortController();
+    const previousMessages = state.messages;
     const userMessage: ChatMessageRecord = {
       id: createMessageId('user'),
       role: 'user',
@@ -133,11 +171,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
       status: 'streaming',
       expectsStructured: plan.expectsStructured,
     };
-    const history = buildHistory(state.messages, content, buildSystemPrompt(plan));
+    const baseSystemPrompt = buildSystemPrompt(plan);
     const userOverride = useSettingsStore.getState().engineMode;
+    const temperature = useSettingsStore.getState().inference.temperature;
+    const maxTokens = plan.expectsStructured ? STRUCTURED_MAX_TOKENS : MAX_TOKENS;
+    let summary = state.contextSummary;
+    let compressedCount = state.compressedMessageCount;
 
     set({
-      messages: [...state.messages, userMessage, assistantMessage],
+      messages: [...previousMessages, userMessage, assistantMessage],
       input: '',
       error: null,
       isGenerating: true,
@@ -157,6 +199,44 @@ export const useChatStore = create<ChatState>((set, get) => ({
           message.id === assistantId ? update(message) : message,
         ),
       }));
+    };
+
+    const recordRequest = (input: {
+      kind: 'chat' | 'summarize';
+      metrics: InferenceMetrics;
+      reason: RouteReason;
+      promptText: string;
+      requestTemperature: number;
+      requestMaxTokens: number;
+    }) => {
+      try {
+        const loaded = input.metrics.engine === 'local' ? getLoadedModel() : null;
+        recordBenchmark({
+          kind: input.kind,
+          metrics: input.metrics,
+          reason: input.reason,
+          promptText: input.promptText,
+          temperature: input.requestTemperature,
+          maxTokens: input.requestMaxTokens,
+          ...(input.metrics.memoryMb !== undefined
+            ? { memoryMb: input.metrics.memoryMb }
+            : {}),
+          ...(loaded
+            ? {
+                local: {
+                  nCtx: loaded.nCtx,
+                  kvCacheQuantized: loaded.kvCacheQuantized,
+                  modelLoadMs: loaded.loadDurationMs,
+                  ...(loaded.modelFileSizeBytes !== undefined
+                    ? { modelFileSizeBytes: loaded.modelFileSizeBytes }
+                    : {}),
+                },
+              }
+            : {}),
+        });
+      } catch {
+        // 基准落库失败不影响对话展示。
+      }
     };
 
     const handleAttemptStart = (event: RouteAttemptEvent) => {
@@ -195,21 +275,138 @@ export const useChatStore = create<ChatState>((set, get) => ({
     };
 
     try {
+      const previousHistory = toHistoryMessages(previousMessages);
+      // 隐私会话粘性：当前输入或历史中出现过隐私记录后，后续追问（如「总花销多少」）仍强制端侧，避免把隐私历史发往云端。
+      const conversationIsPrivate =
+        classifyIntent(content) === 'private_record' ||
+        historyContainsPrivateIntent(previousHistory);
+      const settingsState = useSettingsStore.getState();
+      const effectiveNctx = getLoadedModel()?.nCtx ?? settingsState.inference.nCtx;
+      const threshold = computeCompressionThreshold(effectiveNctx);
+
+      const historyBeforeCompression = buildRequestHistory({
+        messages: previousHistory,
+        pendingUserContent: content,
+        baseSystemPrompt,
+        summary,
+        skipCount: compressedCount,
+      });
+      const beforeMeasurement = await measureHistoryTokens(historyBeforeCompression);
+      if (controller.signal.aborted || get().runId !== runId) {
+        return;
+      }
+
+      if (beforeMeasurement.tokens >= threshold) {
+        const compressionPlan = planContextCompression({
+          messages: previousHistory,
+          compressedCount,
+          keepRecent: KEEP_RECENT_MESSAGES,
+        });
+        if (compressionPlan) {
+          set({ compressing: true });
+          try {
+            const privateSummary = conversationIsPrivate;
+            const summaryResult = await routeChat({
+              messages: buildSummaryRequestMessages({
+                existingSummary: summary,
+                messages: compressionPlan.toSummarize,
+              }),
+              userText: privateSummary ? SUMMARY_PRIVATE_USER_TEXT : SUMMARY_USER_TEXT,
+              intentOverride: privateSummary ? 'private_record' : undefined,
+              // 隐私摘要强制端侧：即使全局为手动云端模式，也不得把隐私历史发往云端。
+              userOverride: privateSummary ? 'local' : userOverride,
+              options: {
+                signal: controller.signal,
+                maxTokens: SUMMARY_MAX_TOKENS,
+                temperature: SUMMARY_TEMPERATURE,
+              },
+              onAttemptStart: () => undefined,
+              onChunk: () => undefined,
+            });
+            if (controller.signal.aborted || get().runId !== runId) {
+              return;
+            }
+            const summaryText = summaryResult.text.trim();
+            if (summaryText.length > 0) {
+              summary = summaryText;
+              compressedCount = compressionPlan.cutoff;
+              set({
+                contextSummary: summary,
+                compressedMessageCount: compressedCount,
+                compressionNotice: `已自动压缩早前 ${compressionPlan.cutoff} 条消息为摘要（保留金额、日期等关键实体）。`,
+              });
+              recordRequest({
+                kind: 'summarize',
+                metrics: summaryResult.metrics,
+                reason: summaryResult.reason,
+                promptText: SUMMARY_PROMPT_LABEL,
+                requestTemperature: SUMMARY_TEMPERATURE,
+                requestMaxTokens: SUMMARY_MAX_TOKENS,
+              });
+            } else {
+              compressedCount = compressionPlan.cutoff;
+              set({
+                compressedMessageCount: compressedCount,
+                compressionNotice: '上下文压缩返回空摘要，本次仅携带最近消息继续回答。',
+              });
+            }
+          } catch (error) {
+            if (controller.signal.aborted || isCanceledError(error)) {
+              throw error;
+            }
+            compressedCount = compressionPlan.cutoff;
+            set({
+              compressedMessageCount: compressedCount,
+              compressionNotice: `上下文压缩失败（${getErrorMessage(error)}），本次仅携带最近消息继续回答。`,
+            });
+          } finally {
+            if (get().runId === runId) {
+              set({ compressing: false });
+            }
+          }
+        }
+      }
+
+      if (controller.signal.aborted || get().runId !== runId) {
+        return;
+      }
+
+      const finalHistory = buildRequestHistory({
+        messages: previousHistory,
+        pendingUserContent: content,
+        baseSystemPrompt,
+        summary,
+        skipCount: compressedCount,
+      });
+      const finalMeasurement = await measureHistoryTokens(finalHistory);
+      if (controller.signal.aborted || get().runId !== runId) {
+        return;
+      }
+      set({
+        contextUsage: {
+          tokens: finalMeasurement.tokens,
+          threshold,
+          nCtx: effectiveNctx,
+          exact: finalMeasurement.exact,
+        },
+      });
+
       const result = await routeChat({
-        messages: history,
+        messages: finalHistory,
         userText: content,
+        intentOverride: conversationIsPrivate ? 'private_record' : undefined,
         userOverride,
         options: {
           signal: controller.signal,
-          maxTokens: plan.expectsStructured ? STRUCTURED_MAX_TOKENS : MAX_TOKENS,
-          temperature: TEMPERATURE,
+          maxTokens,
+          temperature,
           ...(plan.expectsStructured
             ? { responseSchema: buildIntentJsonSchema(plan.expectedTypes) }
             : {}),
         },
         validateResult: plan.expectsStructured
-          ? (text) => {
-              const parsed = parseIntentOutput(text, true);
+          ? (output) => {
+              const parsed = parseIntentOutput(output, true);
               return parsed.ok ? { ok: true } : { ok: false, error: parsed.error };
             }
           : undefined,
@@ -232,6 +429,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         status: 'done',
         error: undefined,
       }));
+      recordRequest({
+        kind: 'chat',
+        metrics: result.metrics,
+        reason: result.reason,
+        promptText: content,
+        requestTemperature: temperature,
+        requestMaxTokens: maxTokens,
+      });
     } catch (error) {
       if (get().runId !== runId) {
         return;
@@ -259,7 +464,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     } finally {
       if (get().runId === runId) {
-        set({ controller: null, isGenerating: false });
+        set({ controller: null, isGenerating: false, compressing: false });
       }
     }
   },
@@ -289,6 +494,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       isGenerating: false,
       controller: null,
       runId: nextRunId,
+      contextSummary: null,
+      compressedMessageCount: 0,
+      compressionNotice: null,
+      compressing: false,
+      contextUsage: null,
     });
   },
 
